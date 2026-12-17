@@ -1,4 +1,5 @@
 import json
+import random
 import re
 import socket
 import threading
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from huddlekey import evalai, rag
+from huddlekey.detect import Match, luhn_ok
 from huddlekey.firewall import Firewall, FirewallError, MockLLM
 from huddlekey.gateway import Gateway, make_server, sign_http
 from huddlekey.kautilya import Gate, PolicyError, make_request, mask, parse_policy
@@ -261,6 +263,45 @@ class Coverage(Base):
         for v in ("078051120", ["078051120"], 219099999):
             self.fw.chat("analyst-1", "x", {"messages": [], "metadata": {"ssn": v}})
             self.assertRegex(self.mock.requests[-1], r"SSN_tok_")
+
+    def test_field_names_that_mean_ssn(self):
+        """Proves the names real records use count as the cue, and that a word holding the letters does not."""
+        for key in ("customer_ssn", "customerSsn", "ssn_number", "social_security_number", "socialSecurityNumber", "SSN#"):
+            with self.subTest(key):
+                self.fw.chat("analyst-1", "x", {"messages": [], "metadata": {key: "078051120"}})
+                self.assertNotIn("078051120", self.mock.requests[-1])
+        for key in ("order", "classno", "lessnumber"):
+            with self.subTest(key):
+                self.assertEqual(self.fw.clean({key: "178051120"}, "acme", "x", {})[0], {key: "178051120"})
+
+    def test_text_made_of_escapes_or_folded_letters_scans_in_seconds(self):
+        """Performance and regression. 46 KB of "\\u0034", or a tool result in Hindi, took 20 seconds: the scan
+        walked the same long word again for every character in it."""
+        for text in ("\\u0034" * 8000, json.dumps({"note": "\u0915" * 8000}), "\u0430" * 8000):
+            t0 = time.perf_counter()
+            self.fw.redact(text, "acme")
+            self.assertLess(time.perf_counter() - t0, 8)
+
+    def test_many_values_in_one_request_scan_in_seconds(self):
+        """Performance and regression. 500 cards in 23 KB took 30 seconds: each value was one more regex pass."""
+        cards = [c for c in (f"4111{n:012d}" for n in range(5200)) if luhn_ok(c)][:500]
+        self.assertEqual(len(cards), 500)
+        t0 = time.perf_counter()
+        out, _ = self.fw.clean({"a": cards, "b": " ".join(cards)}, "acme", "x", {})
+        self.assertLess(time.perf_counter() - t0, 15)
+        self.assertFalse([c for c in cards if c in json.dumps(out)])
+
+    def test_sweep_finds_copies_in_any_separators(self):
+        """Property, 3,000 seeded texts. Proves the sweep finds exactly the copies a plain pattern finds."""
+        rng = random.Random(20261217)
+        for _ in range(3000):
+            values = ["".join(rng.choice("12") for _ in range(rng.choice([9, 10]))) for _ in range(2)]
+            text = "".join(rng.choice([*"12", *" .-x|\u0661", rng.choice([" ", ".", "-", ""]).join(rng.choice(values))])
+                           for _ in range(rng.randint(1, 30)))
+            for v in values:
+                got = Firewall._sweep(text, [], [Match("SSN", "ssn", -1, -1, "", v, 0)])
+                rx = r"(?<!\d)" + r"[ .-]?".join(v) + r"(?!\d)"
+                self.assertEqual([(m.start, m.end) for m in got], [m.span() for m in re.finditer(rx, text)], ascii(text))
 
     def test_bare_copy_before_the_labelled_one(self):
         """Proves the sweep covers the whole request in either order. A bare copy in an earlier message used to

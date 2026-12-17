@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from huddlekey import evalai, rag
-from huddlekey.detect import Match, luhn_ok
+from huddlekey.detect import luhn_ok
 from huddlekey.firewall import Firewall, FirewallError, MockLLM
 from huddlekey.gateway import Gateway, make_server, sign_http
 from huddlekey.kautilya import Gate, PolicyError, make_request, mask, parse_policy
@@ -274,6 +274,13 @@ class Coverage(Base):
             with self.subTest(key):
                 self.assertEqual(self.fw.clean({key: "178051120"}, "acme", "x", {})[0], {key: "178051120"})
 
+    def test_ss_number_sign_is_a_cue_whatever_follows(self):
+        """Regression. Proves "SS#no", "SS#number" and "SS#num" still count as the cue."""
+        for text in ("SS#number: 078051120", "SS#no 078051120", "ss#is 078051120", "SS# 078051120", "SS#: 078051120"):
+            with self.subTest(text):
+                self.assertNotIn("078051120", self.fw.redact(text, "acme").text)
+        self.assertNotIn("078051120", json.dumps(self.fw.clean({"SS#num": "078051120"}, "acme", "x", {})[0]))
+
     def test_text_made_of_escapes_or_folded_letters_scans_in_seconds(self):
         """Performance and regression. 46 KB of "\\u0034", or a tool result in Hindi, took 20 seconds: the scan
         walked the same long word again for every character in it."""
@@ -290,6 +297,9 @@ class Coverage(Base):
         out, _ = self.fw.clean({"a": cards, "b": " ".join(cards)}, "acme", "x", {})
         self.assertLess(time.perf_counter() - t0, 15)
         self.assertFalse([c for c in cards if c in json.dumps(out)])
+        t0 = time.perf_counter()
+        self.assertEqual(len(self.fw.detector.scan("ssn 078051120 " * 8000)), 8000)    # 62 s for 13,000 before
+        self.assertLess(time.perf_counter() - t0, 8)
 
     def test_sweep_finds_copies_in_any_separators(self):
         """Property, 3,000 seeded texts. Proves the sweep finds exactly the copies a plain pattern finds."""
@@ -299,7 +309,7 @@ class Coverage(Base):
             text = "".join(rng.choice([*"12", *" .-x|\u0661", rng.choice([" ", ".", "-", ""]).join(rng.choice(values))])
                            for _ in range(rng.randint(1, 30)))
             for v in values:
-                got = Firewall._sweep(text, [], [Match("SSN", "ssn", -1, -1, "", v, 0)])
+                got = Firewall._sweep(text, [], [("SSN", "ssn", v, 0)])
                 rx = r"(?<!\d)" + r"[ .-]?".join(v) + r"(?!\d)"
                 self.assertEqual([(m.start, m.end) for m in got], [m.span() for m in re.finditer(rx, text)], ascii(text))
 

@@ -37,7 +37,7 @@ I would rather list these than have a reviewer find them:
 - **Mangled tokens are not revealed.** If a real model rewrites a token, it stays text. That fails closed, but it costs answers.
 - **Tool execution is not policy-gated, only values are.** A tool call with no tokens in it runs without a decision; deciding which tools an agent may call at all belongs to the agent runtime.
 - **No streaming, one request at a time, plain HTTP on loopback.** TLS, concurrency and streaming with a hold-back buffer belong to a service layer.
-- **The real-provider upstream is untested here.** `HTTPUpstream` is about 20 lines of `urllib` and is not run by the tests, which make no network calls.
+- **The real-provider upstream is untested here.** `HTTPUpstream` is about 25 lines of `urllib`. The tests run it against a loopback server for failures and malformed replies, never against a real provider.
 
 ## What Phase 4 does not protect against
 

@@ -16,12 +16,14 @@ KAUTILYA (kautilya.Gate); the CLI only reaches detokenize through the gate.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
 import secrets
 import time
 from pathlib import Path
 
-from . import hufu
+from . import hufu, strictjson
 from .ff1 import FF1, FF1Error
 from .keyring import Keyring, KeyringError, Sealed, UnknownKeyVersion
 from .khipu import Khipu
@@ -34,6 +36,7 @@ TOKEN_PREFIX = "tok_"
 
 
 ATTEMPTS = "custody-attempts.jsonl"
+UNREADABLE = "custody-attempts.unreadable"
 
 
 class CommitmentMismatch(Exception):
@@ -135,9 +138,27 @@ class Huddlekey:
             b = cls(home, durable, kr)
             pending = home / ATTEMPTS
             if pending.exists():
-                for line in pending.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
-                        b.ledger.append("unseal-failed", attempt=json.loads(line), outcome="logged")
+                bad = []
+                for line in pending.read_bytes().splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        attempt = strictjson.loads(line)
+                    except ValueError:
+                        attempt = None
+                    if isinstance(attempt, dict):
+                        b.ledger.append("unseal-failed", attempt=attempt, outcome="logged")
+                    else:
+                        bad.append(line + b"\n")
+                if bad:
+                    # Evidence, not a reason to stay sealed: kept as it was, with its hash on record.
+                    kept = b"".join(bad)
+                    with open(home / UNREADABLE, "ab") as f:
+                        f.write(kept)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    b.ledger.append("unseal-failed", unreadable=UNREADABLE, lines=len(bad),
+                                    sha256=hashlib.sha256(kept).hexdigest(), outcome="logged")
                 pending.unlink()
             if breakglass:
                 b.ledger.append("breakglass", custodians=used, reason=reason.strip(),

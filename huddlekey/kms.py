@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -42,6 +43,7 @@ import urllib.request
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from . import strictjson
 from .compat import getenv
 
 ENVELOPE = "bulla-kms-envelope/1"
@@ -290,27 +292,31 @@ class VaultTransitProvider(KeyProvider):
         req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx) as r:  # noqa: S310
-                return json.loads(r.read())
+                d = strictjson.loads(r.read())
         except urllib.error.HTTPError as exc:
             try:
-                errs = json.loads(exc.read()).get("errors") or []
-            except ValueError:
+                errs = list(strictjson.loads(exc.read())["errors"])
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
                 errs = []
             raise KeyProviderError(f"vault-transit {op}: HTTP {exc.code} {'; '.join(map(str, errs))[:200]}") from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             raise KeyProviderError(f"vault-transit {op}: {type(exc).__name__}") from None
+        if not isinstance(d, dict) or not isinstance(d.get("data"), dict):
+            raise KeyProviderError(f"vault-transit {op}: response has no data object")
+        return d["data"]
 
     def wrap_key(self, pdek: bytes, context: dict[str, str]) -> dict:
-        d = self._call("encrypt", {"plaintext": _b64(pdek)}).get("data") or {}
+        d = self._call("encrypt", {"plaintext": _b64(pdek)})
         if not isinstance(d.get("ciphertext"), str) or not d["ciphertext"].startswith("vault:v"):
             raise KeyProviderError("vault-transit encrypt: response has no vault:v ciphertext")
         return {"ciphertext": d["ciphertext"], "key_version": d.get("key_version")}
 
     def unwrap_key(self, wrapped: dict, context: dict[str, str]) -> bytes:
-        d = self._call("decrypt", {"ciphertext": wrapped["ciphertext"]}).get("data") or {}
-        if not isinstance(d.get("plaintext"), str):
-            raise KeyProviderError("vault-transit decrypt: response has no plaintext")
-        return _unb64(d["plaintext"])
+        d = self._call("decrypt", {"ciphertext": wrapped["ciphertext"]})
+        try:
+            return _unb64(d["plaintext"])
+        except (KeyError, TypeError, ValueError):
+            raise KeyProviderError("vault-transit decrypt: response has no base64 plaintext") from None
 
 
 # --- PKCS#11 ------------------------------------------------------------------------------------

@@ -241,7 +241,7 @@ class Coverage(Base):
                     {"role": "tool", "tool_call_id": "call_a1", "content": "none"}],
                 "tools": [{"type": "function", "function": {"name": "find_person", "strict": True, "parameters": {
                     "type": "object", "properties": {"page": {"type": "integer"}, "ssn": {"type": "string"}}}}}]}
-        fw = Firewall(self.b, upstream=Canned({"choices": []}))
+        fw = Firewall(self.b, upstream=Canned({"choices": [{"message": {"content": "ok"}}]}))
         fw.chat("analyst-1", "summary", body)
         self.assertEqual(json.loads(fw.upstream.requests[0]), body)
 

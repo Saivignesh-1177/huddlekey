@@ -55,6 +55,10 @@ class LedgerWriteError(RuntimeError):
     what reached the disk is unknown until a quorum restarts and verifies it."""
 
 
+class ReceiptError(ValueError):
+    """Not a receipt at all, as opposed to a receipt that does not check out."""
+
+
 def _canon(obj: dict) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
 
@@ -380,12 +384,17 @@ class Khipu:
         """A receipt is the client's half of the tally: (seq, leaf, size, root).
         Valid if the leaf is in the tree it names and today's tree extends that
         tree without rewriting it."""
-        seq, size = receipt["seq"], receipt["size"]
+        try:
+            seq, size = receipt["seq"], receipt["size"]
+            leaf, old_root = bytes.fromhex(receipt["leaf"]), bytes.fromhex(receipt["root"])
+            if type(seq) is not int or type(size) is not int or not 0 <= seq < size:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise ReceiptError("a receipt is an object with whole numbers seq < size, and leaf and root in hex") from None
         if size > len(self.leaves):
             return False
-        old_root = bytes.fromhex(receipt["root"])
         incl = [bytes.fromhex(h) for h in self.inclusion(seq, size)]
-        if not merkle.verify_inclusion(seq, size, bytes.fromhex(receipt["leaf"]), incl, old_root):
+        if not merkle.verify_inclusion(seq, size, leaf, incl, old_root):
             return False
         cons = merkle.consistency_proof(size, self.leaves)
         return merkle.verify_consistency(size, len(self.leaves), old_root, self.frontier.root(), cons)

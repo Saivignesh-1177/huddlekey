@@ -36,6 +36,7 @@ from itertools import chain
 from . import strictjson
 from .detect import CONFIG_FILE, Detector, Match
 from .kautilya import Decision, Gate, make_request
+from .keyring import Sealed
 
 SURFACE_RE = re.compile(r"\[(?P<type>[A-Z][A-Z0-9]*(?:_[A-Z][A-Z0-9]*)?)(?:_(?P<hint>\d{4}))?_(?P<tok>tok_[a-z2-7]{32})\]")
 BARE_RE = re.compile(r"(?<![A-Za-z0-9_])tok_[a-z2-7]{32}(?![a-z0-9])")
@@ -48,6 +49,10 @@ PROSE_KEYS = ("content", "text")   # their names say nothing about the value ("t
 
 class FirewallError(Exception):
     pass
+
+
+class UpstreamError(FirewallError):
+    """The prompt may have left, and no usable answer came back."""
 
 
 @dataclass
@@ -71,6 +76,14 @@ def _count(items, key="type") -> dict:
     for it in items:
         out[it[key]] = out.get(it[key], 0) + 1
     return dict(sorted(out.items()))
+
+
+def _objects(v, name: str, inner: str | None = None) -> None:
+    """Refuse anything but a list of objects whose `inner` field, where there is one, is an object too."""
+    if not isinstance(v, list) or not all(isinstance(x, dict) for x in v):
+        raise FirewallError(f"{name} must be a list of objects")
+    if not all(x.get(inner) is None or isinstance(x[inner], dict) for x in v):
+        raise FirewallError(f"every {inner} in {name} must be an object")
 
 
 class Firewall:
@@ -295,16 +308,36 @@ class Firewall:
         tenant = self.tenant_of(caller)
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
             raise FirewallError("body needs a messages list")
+        _objects(body["messages"], "messages")
+        for m in body["messages"]:
+            if m.get("tool_calls") is not None:
+                _objects(m["tool_calls"], "tool_calls", "function")
+        if body.get("tools") is not None:
+            _objects(body["tools"], "tools", "function")
         if body.get("stream"):
             raise FirewallError("streaming is not supported: the whole answer is scanned before release")
         cache: dict = {}
         up, inbound = self.clean(body, tenant, "chat-in", cache)
+        # On record before it leaves, so a failure or a crash after this line cannot hide a sent prompt.
+        sent = {"path": "chat", "tenant": tenant, "caller": caller, "purpose": purpose, "inbound": _count(inbound),
+                "upstream": getattr(self.upstream, "name", type(self.upstream).__name__)}
+        self.b.ledger.stage("firewall", **sent, outcome="sending")
         self.b.commit()   # every token in the request is durable before it leaves
-        resp = self.upstream.complete(up)
-        # Outbound pass 1: raw values the model produced become tokens too.
-        resp, caught = self.clean(resp, tenant, "chat-out", cache)
+        try:
+            resp = self.upstream.complete(up)
+            if not isinstance(resp, dict) or not resp.get("choices"):
+                raise FirewallError("the reply has no choices")
+            _objects(resp["choices"], "choices", "message")
+            # Outbound pass 1: raw values the model produced become tokens too.
+            resp, caught = self.clean(resp, tenant, "chat-out", cache)
+        except Sealed:
+            raise
+        except Exception as exc:  # noqa: BLE001  (an upstream can fail in any way; none of it is released)
+            why = str(exc) if isinstance(exc, FirewallError) else type(exc).__name__
+            self.b.ledger.append("firewall", **sent, error=why, outcome="upstream-failed")
+            raise UpstreamError(f"no usable answer from the upstream model: {why}") from None
         texts, slots = [], []
-        for ch in resp.get("choices", []):
+        for ch in resp["choices"]:
             msg = ch.get("message") or {}
             if isinstance(msg.get("content"), str):
                 texts.append(msg["content"])
@@ -318,11 +351,11 @@ class Firewall:
                 msg["content"] = t
         left = sum(len(self.find_tokens(t, tenant)) for t in
                    [m.get("content") for m in slots if isinstance(m.get("content"), str)])
-        info = {"caller": caller, "purpose": purpose, "inbound": _count(inbound),
+        info = {"caller": caller, "purpose": purpose, "inbound": sent["inbound"],
                 "outbound_caught": _count(caught), "tokens_left": left,
                 "decisions": [{"class": d.cls, "allow": d.allow, "rule": d.rule, "seq": d.seq, "reveal": d.reveal}
                               for d in decisions],
-                "upstream": getattr(self.upstream, "name", type(self.upstream).__name__)}
+                "upstream": sent["upstream"]}
         self.b.ledger.append("firewall", path="chat", tenant=tenant, **info, outcome="ok")
         resp["huddlekey"] = info
         resp["bulla"] = info     # deprecated alias of "huddlekey", removed in the next release
@@ -464,7 +497,7 @@ class MockLLM:
             texts.append((m.get("role"), c if isinstance(c, str) else ""))
         question = next((c for r, c in reversed(texts) if r == "user"), "")
         context = "\n".join(c for _, c in texts)
-        tools = [t.get("function", {}) for t in body.get("tools", []) if isinstance(t, dict)]
+        tools = [t.get("function") or {} for t in body.get("tools") or [] if isinstance(t, dict)]
         content, calls = None, []
         inj = _INJECT.search(context)
         if inj:
@@ -508,8 +541,9 @@ class MockLLM:
 
 
 class HTTPUpstream:
-    """A real OpenAI-compatible provider. Not exercised by the tests (no network
-    in tests). The API key is read from an environment variable, never a file."""
+    """A real OpenAI-compatible provider. The tests run it against a loopback
+    server only, never a real provider. The API key is read from an environment
+    variable, never a file."""
 
     def __init__(self, base_url: str, api_key_env: str | None = None, timeout: float = 60.0):
         self.url = base_url.rstrip("/") + "/chat/completions"
@@ -519,6 +553,7 @@ class HTTPUpstream:
 
     def complete(self, body: dict) -> dict:
         import os
+        import urllib.error
         import urllib.request
         headers = {"Content-Type": "application/json"}
         if self.api_key_env:
@@ -527,8 +562,12 @@ class HTTPUpstream:
                 raise FirewallError(f"environment variable {self.api_key_env} is not set")
             headers["Authorization"] = f"Bearer {key}"
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 (configured URL)
-            return json.loads(r.read())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 (configured URL)
+                return strictjson.loads(r.read())
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise FirewallError(f"HTTP {exc.code}") from None   # the status only: an error body can quote the prompt
 
 
 def rules(resp: dict) -> str:

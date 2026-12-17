@@ -43,6 +43,12 @@ class _Base(unittest.TestCase):
 
 
 class Custody(_Base):
+    def test_a_deeply_nested_share_is_refused_by_name(self):
+        """Proves a share file nested past the limit is named and refused, not a traceback in the middle of an unseal."""
+        self.c[0].write_text("[" * 100_000 + "]" * 100_000)
+        with self.assertRaisesRegex(hufu.ShareError, "not a readable share file"):
+            hufu.load_share(self.c[0])
+
     def test_no_file_holds_a_key_in_the_clear(self):
         b = self.open(self.c[:3])
         secrets_ = [self.kek1, bytes(b.keyring._commit), bytes(b.keyring._ledger_sk)]

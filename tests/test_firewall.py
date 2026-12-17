@@ -309,6 +309,23 @@ class HTTPGateway(Base):
         self.assertEqual(code, 200)
         self.assertIs(type(out["bulla"]), dict)
 
+    def test_unusable_bodies_get_an_answer(self):
+        """Proves a signed body, or tool arguments a model wrote, that is too deep, not JSON or not an object gets
+        a 400 and leaves the gateway serving. Each used to end in a traceback and a dropped connection."""
+        deep = "[" * 50_000 + "]" * 50_000
+        tool = json.dumps({"tool": "t", "arguments": deep})
+        not_json = json.dumps({"tool": "t", "arguments": "{not json"})
+        for path, raw in (("/v1/chat/completions", deep), ("/v1/redact", deep), ("/v1/redact", "[1]"),
+                          ("/v1/redact", "null"), ("/v1/tool-call", tool), ("/v1/tool-call", not_json)):
+            with self.subTest(path=path, raw=raw[:30]):
+                data = raw.encode()
+                h = sign_http("support-1", self.keys["support-1"], "POST", path, data, "support-chat")
+                code, out = self.post(path, data, h)
+                self.assertEqual(code, 400)
+                self.assertLess(len(out["error"]["message"]), 200)
+        data, h = self.signed("support-1", "/v1/redact", {"text": "hello"}, "support-chat")
+        self.assertEqual(self.post("/v1/redact", data, h), (200, {"entities": [], "text": "hello"}))
+
     def test_endpoints_and_auth(self):
         body = {"messages": [{"role": "system", "content": "Customer C-9 paid with card 4111111111111111."},
                              {"role": "user", "content": "Which card did customer C-9 pay with?"}]}

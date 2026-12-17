@@ -37,6 +37,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 
+from . import strictjson
 from .normalize import normalize
 
 CONFIG_FILE = "firewall.json"
@@ -163,7 +164,7 @@ class Detector:
         """Validate a firewall config. Unknown keys are errors, as in the policy
         parser, so a typo cannot quietly switch a detector off."""
         try:
-            c = json.loads(raw or b"{}")
+            c = strictjson.loads(raw or b"{}")
         except ValueError as exc:
             raise ConfigError(f"config is not valid JSON: {exc}") from None
         if not isinstance(c, dict):
@@ -174,6 +175,9 @@ class Detector:
                           "secret_min_entropy", "reuse_tokens", "normalize"}
         if extra:
             raise ConfigError(f"unknown top-level keys: {sorted(extra)}")
+        for key in ("custom", "dictionaries"):
+            if not isinstance(c.get(key, []), list):
+                raise ConfigError(f"{key} must be a list")
         types: dict[str, dict] = {}
         for name, (cls, prio, action) in BUILTINS.items():
             types[name] = {"kind": "builtin", "cls": cls, "priority": prio, "action": action,

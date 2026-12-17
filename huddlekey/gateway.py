@@ -33,6 +33,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import strictjson
 from .compat import gateway_headers
 from .firewall import Firewall, FirewallError
 from .keyring import Sealed
@@ -135,9 +136,11 @@ class Gateway:
         except PermissionError as exc:
             return 401, {"error": {"message": str(exc), "type": "auth"}}
         try:
-            req = json.loads(body or b"{}")
+            req = strictjson.loads(body or b"{}")
         except ValueError:
-            return 400, {"error": {"message": "body is not JSON"}}
+            return 400, {"error": {"message": "body is not JSON, or is nested too deeply"}}
+        if not isinstance(req, dict):
+            return 400, {"error": {"message": "body must be a JSON object"}}
         try:
             if path == "/v1/chat/completions":
                 return 200, self.fw.chat(caller, purpose, req, detokenize=detok)

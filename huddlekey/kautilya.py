@@ -52,6 +52,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import strictjson
+
 POLICY_FILE = "policy.json"
 REQ_DOMAIN = b"bulla/kautilya/request/v1\n"
 APPROVE_DOMAIN = b"bulla/kautilya/approve/v1\n"
@@ -76,7 +78,7 @@ def parse_policy(raw: bytes) -> dict:
     """Parse and validate. Unknown keys are errors, so a typo cannot silently
     drop a constraint."""
     try:
-        pol = json.loads(raw)
+        pol = strictjson.loads(raw)
     except ValueError as exc:
         raise PolicyError(f"policy is not valid JSON: {exc}") from None
     if not isinstance(pol, dict) or pol.get("version") != 1:
@@ -93,6 +95,8 @@ def parse_policy(raw: bytes) -> dict:
                "two_person_above", "approver_roles", "rate", "tools", "reveal"}
     ids = set()
     for r in rules:
+        if not isinstance(r, dict):
+            raise PolicyError("every rule must be a JSON object")
         rid = r.get("id")
         if not isinstance(rid, str) or not rid or rid in ids or rid.startswith(("SYS-", "DEFAULT")):
             raise PolicyError(f"rule id {rid!r} missing, duplicate or reserved")

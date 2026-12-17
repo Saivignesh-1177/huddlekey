@@ -40,6 +40,7 @@ BARE_RE = re.compile(r"(?<![A-Za-z0-9_])tok_[a-z2-7]{32}(?![a-z0-9])")
 REDACTED_RE = re.compile(r"\[[A-Z][A-Z0-9_]*_redacted_[0-9a-f]{8}\]")
 DIGITS_RE = re.compile(r"(?<!\d)\d{6,19}(?!\d)")
 MASK = "\x00"
+DIGIT_RUN_RE = re.compile(r"\d(?:[ .-]?\d)+")
 PROSE_KEYS = ("content", "text")   # their names say nothing about the value ("text" is also a phone cue)
 
 
@@ -187,16 +188,29 @@ class Firewall:
         extra: list[Match] = []
         taken = [(m.start, m.end) for m in matches]
         done = set()
+        # Every run of digits with single separators, once, so each value is one lookup and not one pass of a regex.
+        digit_at: list[int] = []
+        runs = []
+        for run in DIGIT_RUN_RE.finditer(text):
+            at = [i for i in range(run.start(), run.end()) if text[i].isdecimal()]
+            digit_at.extend([*at, -1])
+            runs.append("".join(text[i] for i in at) + "|")
+        runs = "".join(runs)
         for m in list(matches) + list(seen):
             digits = re.sub(r"\D", "", m.norm)
             if len(digits) < 9 or digits in done:
                 continue
             done.add(digits)
-            rx = re.compile(r"(?<!\d)" + r"[ .-]?".join(digits) + r"(?!\d)")
-            for x in rx.finditer(text):
-                if all(x.end() <= a or x.start() >= b for a, b in taken):
-                    taken.append(x.span())
-                    extra.append(Match(m.type, m.cls, x.start(), x.end(), x.group(), m.norm, m.priority))
+            k = runs.find(digits)
+            while k >= 0:
+                start, end = digit_at[k], digit_at[k + len(digits) - 1] + 1
+                if text[start - 1:start].isdecimal() or text[end:end + 1].isdecimal():
+                    k = runs.find(digits, k + 1)    # part of a longer number
+                    continue
+                if all(end <= a or start >= b for a, b in taken):
+                    taken.append((start, end))
+                    extra.append(Match(m.type, m.cls, start, end, text[start:end], m.norm, m.priority))
+                k = runs.find(digits, k + len(digits))
         return sorted(matches + extra, key=lambda m: m.start) if extra else matches
 
     def _replace(self, m: Match, tenant: str, via: str, cache: dict) -> tuple[str, str | None, int]:

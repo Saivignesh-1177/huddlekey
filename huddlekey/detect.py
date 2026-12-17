@@ -129,7 +129,9 @@ def entropy(s: str) -> float:
 _PAN_RUN = re.compile(r"(?<![\w.])\d(?:[ -]?\d){12,}(?!\w)")
 _SSN_SEP = re.compile(r"(?<![\w-])(\d{3})([- ])(\d{2})\2(\d{4})(?![\w-])")
 _SSN_BARE = re.compile(r"(?<![\w-])(\d{3})(\d{2})(\d{4})(?![\w-])")
-_SSN_CTX = re.compile(r"(?i)(?:\bssn|social security|soc\.? ?sec|ss#|ss no)\b")
+# also as a field name: customer_ssn, customerSsn, social_security_number, socialSecurityNumber
+_SSN_CTX = re.compile(r"(?i)(?:(?<![a-z])ssn|(?-i:(?<=[a-z])S(?:sn|SN))|social[ _-]?security(?:[ _-]?(?:number|num|no))?"
+                      r"|soc\.?[ _]?sec|ss#|(?<![a-z])ss[ _]no)(?![a-z])")
 _EMAIL = re.compile(r"(?<![\w.+%-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@"
                     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?![\w-])")
 _NANP = re.compile(r"(?<![\w+])(?:(?P<p>\+?1)[ .-]?)?(?:\((?P<a1>[2-9]\d{2})\) ?|(?P<a2>[2-9]\d{2})[ .-])"

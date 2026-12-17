@@ -104,6 +104,8 @@ class Normalized:
         out: list[tuple[int, int]] = []
         for i in hot:
             lo, hi = max(0, i - pad), min(n, i + pad + 1)
+            if out and hi <= out[-1][1]:
+                continue    # already covered; walking the same long word again for each character is quadratic
             while lo > 0 and not t[lo - 1].isspace():
                 lo -= 1
             while hi < n and not t[hi].isspace():

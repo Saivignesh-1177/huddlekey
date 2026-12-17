@@ -122,7 +122,7 @@ examples/firewall.json    Phase 3 sample firewall config (MRN, code names)
 requirements-kms.txt      Phase 4 optional SDKs (boto3, azure-keyvault-keys, azure-identity, python-pkcs11)
 Dockerfile, .dockerignore Phase 4 non-root image, base pinned by digest
 deploy/kubernetes/huddlekey.yaml  Phase 4 namespace, Deployment, Service, NetworkPolicy (restricted Pod Security)
-tests/            172 unittest tests (fakes.py holds the KMS fakes)
+tests/            unittest tests (fakes.py holds the KMS fakes)
 docs/WALKTHROUGH.md
 ```
 

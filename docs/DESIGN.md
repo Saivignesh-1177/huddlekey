@@ -130,7 +130,7 @@ The decision is appended to KHIPU before anything is decrypted, and each detoken
 
 Decisions and tradeoffs:
 
-- **JSON policy evaluated in Python, not OPA or Cedar.** The design doc names OPA or Cedar. Both mean a binary or a native extension, and this repo runs offline from a plain Python install. The evaluator is about 150 lines and the check order above is the whole semantics. Unknown keys are errors, so a typo such as `max_record` cannot silently drop a limit. Allow-by-default is refused at parse time.
+- **JSON policy evaluated in Python, not OPA or Cedar.** The design doc names OPA or Cedar. Both mean a binary or a native extension, and this repo runs offline from a plain Python install. The evaluator is about 150 lines and the check order above is the whole semantics. Unknown keys are errors, so a typo such as `max_record` cannot silently drop a limit. Every list (roles, tenants, classes, purposes, tools, approver roles, days) must be a non-empty list of non-empty strings, and an hours window that covers no hour is refused, because a deny rule with one would never apply. Allow-by-default is refused at parse time.
 - **The policy hash is pinned inside the sealed keyring.** Editing `policy.json` on disk makes the gate fail closed for everyone. Changing policy takes `policy-load`, which needs an unsealed keyring (a quorum) and is logged with the new hash and rule ids.
 - **Token class comes from the ledger,** recorded at tokenize time, not from the request. A caller cannot relabel a PAN as something less sensitive.
 - **HMAC API keys, kept in the sealed keyring.** The gate needs the shared secret to verify, so I put it behind the same quorum as the KEKs. The caller's copy is a git-ignored file under `callers/`. The tradeoff: whoever controls the unsealed gate can impersonate callers. Asymmetric client keys would fix that and are the next step.
@@ -197,7 +197,7 @@ Decisions and tradeoffs:
 
 | Endpoint | What it does |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI-compatible. Tokenizes every text field going in (messages, content parts, tool results, tool-call arguments), calls the upstream, scans the answer, and reveals tokens in it only if the caller asked (`X-Huddlekey-Detokenize: 1`) and KAUTILYA allows. Adds a `huddlekey` block with entity counts and decision ids. |
+| `POST /v1/chat/completions` | OpenAI-compatible. Tokenizes every string, number and key going in, whatever field it is in, calls the upstream, scans the whole answer the same way, and reveals tokens in the message text only if the caller asked (`X-Huddlekey-Detokenize: 1`) and KAUTILYA allows. Adds a `huddlekey` block with entity counts and decision ids. |
 | `POST /v1/redact` | Tokenize text for any pipeline that is not a chat call. |
 | `POST /v1/tool-call` | The MCP-style guard (below). |
 
@@ -209,6 +209,8 @@ Decisions and tradeoffs:
 - **Reveal is opt-in per request.** Without the flag the answer keeps its tokens and no decision is logged, so a chat UI that does not need values never burns the caller's rate budget or fills the ledger with denies.
 - **One gate request per token class.** A support agent allowed to see the last 4 of a card still sees it when the answer also holds an email they may not see. Within a class it is all or nothing: if an injected answer holds 4 cards and the rule allows 3 per request, the caller gets none (demo step 25, eval attack 2).
 - **Tool-call arguments in a chat answer are never revealed.** They go back to the agent with tokens in them. The agent asks the guard to run the tool, and the guard checks the tool name too.
+- **No field is exempt from the scan.** The first version scanned a list of fields, and a card in any other field went through. Now the whole JSON body is walked, so a field added to the API next year is covered too. The cost: a tool name, id or model name that matches a detector or a dictionary term is replaced as well, the same way everywhere in the request, and the provider may refuse it. A large number that looks like a card becomes a string.
+- **A body needs exactly one `Content-Length`.** Missing is 411, repeated or not a plain number is 400, over 1 MiB is 413, `Transfer-Encoding` is 501. All of this happens before the signature can be checked, so nothing is read without a limit. A read that stalls for 30 seconds is 408.
 - **No streaming.** The whole answer has to be scanned before any of it is released. `stream: true` is refused.
 - **One request at a time.** Requests are handled on worker threads but under one lock, because the ledger has a single writer.
 
@@ -312,6 +314,7 @@ Phase 1 to 3 paid one ledger fsync and one SQLite commit per operation, under on
 
 The detector now runs a second scan over a normalized copy of the text, and keeps only matches that do not overlap the first scan. Normalization never decides anything. It rewrites shapes into forms the existing detectors already handle, and the existing validators still decide (Luhn and network prefix, SSN area, group and serial rules, mod-97, a known TLD):
 
+- JSON escapes read as the character they stand for, so `\n4111...` and `\u0034111...` inside JSON text are seen as a card
 - zero-width and other format characters dropped; fullwidth, Arabic-Indic, Devanagari and other Unicode digits folded to ASCII; Cyrillic and Greek look-alike letters folded inside otherwise-Latin tokens
 - spelled digits (`four one one one`, `double five`, mixed `4 one 1 1`), 9 to 19 digits long
 - digits grouped by dots, slashes, underscores or wide spaces (groups of 2 to 6, at least three groups)

@@ -1,4 +1,5 @@
 import json
+import time
 import unittest
 from pathlib import Path
 
@@ -100,6 +101,14 @@ class Config(unittest.TestCase):
         for c in bad:
             with self.assertRaises(ConfigError, msg=c):
                 Detector.parse_config(json.dumps(c).encode())
+
+    def test_long_digit_runs_scan_in_reasonable_time(self):
+        """Proves 60 KB of two-digit groups scans in seconds. The card search was quadratic in the number of
+        groups and took 39 s, so one signed request could hold the gateway."""
+        for unit in (" 12", "\\n12"):
+            t0 = time.perf_counter()
+            self.assertEqual(found(unit * 20_000), [])
+            self.assertLess(time.perf_counter() - t0, 10)
 
     def test_unusable_config_is_refused(self):
         """Proves deep nesting and a custom or dictionary section that is not a list are config errors, not crashes."""

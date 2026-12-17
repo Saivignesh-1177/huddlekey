@@ -1,11 +1,13 @@
 import json
 import re
+import socket
 import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from huddlekey import evalai, rag
 from huddlekey.firewall import Firewall, FirewallError, MockLLM
@@ -162,6 +164,119 @@ class Chat(Base):
         self.assertNotIn("4111", json.dumps(fw_entries))
 
 
+CARD = "4111111111111111"
+
+
+class Canned(MockLLM):
+    """Answers every request with one fixed reply object."""
+    def __init__(self, reply):
+        super().__init__()
+        self.reply = reply
+
+    def complete(self, body):
+        self.requests.append(json.dumps(body))
+        return json.loads(json.dumps(self.reply))
+
+
+class Coverage(Base):
+    """Every field is scanned, not a list of known ones."""
+
+    def test_no_request_field_carries_a_raw_card(self):
+        """Proves a card is tokenized wherever it sits in a chat request: odd content shapes, names, tool
+        arguments as objects, tool descriptions, unknown top-level fields, numbers and keys. Each used to
+        reach the model as it was."""
+        user = {"role": "user", "content": "hi"}
+        shapes = {
+            "content object": {"messages": [{"role": "user", "content": {"text": CARD}}]},
+            "input_text": {"messages": [{"role": "user", "content": [{"type": "input_text", "input_text": CARD}]}]},
+            "bare string part": {"messages": [{"role": "user", "content": [CARD]}]},
+            "name": {"messages": [{**user, "name": CARD}]},
+            "arguments object": {"messages": [{"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "function": {"name": "f", "arguments": {"card": CARD}}}]}, user]},
+            "function_call": {"messages": [{"role": "assistant", "content": None,
+                                            "function_call": {"name": "f", "arguments": f'{{"c": "{CARD}"}}'}}, user]},
+            "prompt": {"messages": [user], "prompt": CARD},
+            "metadata": {"messages": [user], "metadata": {"a": {"b": [CARD]}}},
+            "tool description": {"messages": [user], "tools": [{"function": {"name": "f", "description": CARD}}]},
+            "integer": {"messages": [user], "metadata": {"card": int(CARD)}},
+            "key": {"messages": [user], "metadata": {CARD: "x"}},
+            "unknown field": {"messages": [user], "added_next_year": {"deep": [[{"er": CARD}]]}},
+        }
+        for name, body in shapes.items():
+            with self.subTest(name):
+                r = self.fw.chat("analyst-1", "summary", body)
+                self.assertNotIn(CARD, self.mock.requests[-1])
+                self.assertIn("PAN_tok_", self.mock.requests[-1])
+                self.assertEqual(r["huddlekey"]["inbound"], {"PAN": 1})
+
+    def test_no_reply_field_carries_a_raw_card(self):
+        """Proves a card the model writes is tokenized in every field of the reply, and only message content is
+        ever revealed. Refusals, reasoning, object arguments and choices[].text used to come back raw."""
+        for name, choice in {
+            "refusal": {"message": {"content": "ok", "refusal": CARD}},
+            "reasoning_content": {"message": {"content": "ok", "reasoning_content": CARD}},
+            "arguments object": {"message": {"content": "ok", "tool_calls": [{"function": {"arguments": {"c": CARD}}}]}},
+            "text": {"text": CARD},
+            "integer": {"message": {"content": "ok"}, "n": int(CARD)},
+        }.items():
+            with self.subTest(name):
+                fw = Firewall(self.b, upstream=Canned({"choices": [choice]}))
+                r = fw.chat("support-1", "support-chat", {"messages": []}, detokenize=True)
+                self.assertNotIn(CARD, json.dumps(r))
+                self.assertIn("PAN_tok_", json.dumps(r["choices"]))
+                self.assertEqual(r["huddlekey"]["outbound_caught"], {"PAN": 1})
+
+    def test_ordinary_request_goes_through_unchanged(self):
+        """Proves the wider scan leaves a request without sensitive values exactly as it was: model, roles, ids,
+        tool names and schemas, numbers and base64 image data."""
+        body = {"model": "gpt-4o-2024-08-06", "temperature": 0.7, "seed": 42, "max_tokens": 4096, "stream": False,
+                "logit_bias": {"50256": -100}, "user": "agent-17",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "Who is in this picture?"}, {
+                        "type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA"}}]},
+                    {"role": "assistant", "content": None, "tool_calls": [{"id": "call_a1", "type": "function",
+                        "function": {"name": "find_person", "arguments": "{\"page\": 2}"}}]},
+                    {"role": "tool", "tool_call_id": "call_a1", "content": "none"}],
+                "tools": [{"type": "function", "function": {"name": "find_person", "strict": True, "parameters": {
+                    "type": "object", "properties": {"page": {"type": "integer"}, "ssn": {"type": "string"}}}}}]}
+        fw = Firewall(self.b, upstream=Canned({"choices": []}))
+        fw.chat("analyst-1", "summary", body)
+        self.assertEqual(json.loads(fw.upstream.requests[0]), body)
+
+    def test_json_escapes_do_not_hide_a_value(self):
+        """Proves a card right after a JSON line break, or with a digit written as a Unicode escape, is tokenized
+        inside JSON text, including what a tool returns. Both used to pass the detector."""
+        for text in (json.dumps({"note": "card:\n" + CARD}), json.dumps({"c": "\uff14" + CARD[1:]}),
+                     json.dumps(json.dumps({"note": "\n" + CARD})), '{"c": "\\u0034' + CARD[1:] + '"}'):
+            with self.subTest(text):
+                r = self.fw.redact(text, "acme")
+                self.assertEqual([e["type"] for e in r.entities], ["PAN"])
+                self.assertNotIn(CARD[1:], r.text)
+                json.loads(r.text)                                    # still the JSON it was
+        self.fw.register_tool("lookup", lambda **kw: {"note": "card:\n" + CARD})
+        self.assertNotIn(CARD, self.fw.tool_call("analyst-1", "x", "lookup", {})["result"])
+
+    def test_key_gives_a_number_its_meaning(self):
+        """Proves nine bare digits under an "ssn" key are tokenized in object form, as they already were in text."""
+        for v in ("078051120", ["078051120"], 219099999):
+            self.fw.chat("analyst-1", "x", {"messages": [], "metadata": {"ssn": v}})
+            self.assertRegex(self.mock.requests[-1], r"SSN_tok_")
+
+    def test_bare_copy_before_the_labelled_one(self):
+        """Proves the sweep covers the whole request in either order. A bare copy in an earlier message used to
+        reach the model next to the token for the same number."""
+        self.fw.chat("analyst-1", "x", {"messages": [{"role": "user", "content": "is 078051120 right?"},
+                                                     {"role": "user", "content": "SSN: 078-05-1120"}]})
+        self.assertNotIn("078051120", self.mock.requests[-1])
+
+    def test_what_cannot_be_scanned_is_refused(self):
+        """Proves a value that is not JSON, or two keys that become one token, is refused before anything is sent."""
+        for extra in ({"x": (CARD,)}, {"x": CARD.encode()}, {"x": {CARD: 1, "4111 1111 1111 1111": 2}}):
+            with self.subTest(str(extra)), self.assertRaises(FirewallError):
+                self.fw.chat("analyst-1", "x", {"messages": [], **extra})
+        self.assertEqual(self.mock.requests, [])
+
+
 class Injection(Base):
     def test_attack_suite_blocked(self):
         res = evalai.injection_attacks(self.b, self.mock)
@@ -217,6 +332,26 @@ class PolicyExtensions(unittest.TestCase):
         p = json.loads(json.dumps(pol))
         p["rules"][0]["reveal"] = "last4"                           # reveal on a deny rule
         with self.assertRaises(PolicyError):
+            parse_policy(json.dumps(p).encode())
+
+    def test_lists_of_names_are_lists(self):
+        """Proves every list in a policy rule must be a non-empty list of non-empty strings. approver_roles given
+        as one string matched by substring, so role "admin" passed for "security-admin"; an empty days list
+        or an hours window of no hours made a deny rule that never applied."""
+        pol = json.loads(AI_POLICY.read_text(encoding="utf-8"))
+        bad = ("security-admin", [], [""], ["risk", 1], ["risk", ["x"]], {"risk": 1}, None, 5)
+        cases = [(f, v) for v in bad for f in ("roles", "tenants", "classes", "purposes", "tools", "approver_roles",
+                                               "days")]
+        cases += [("hours_utc", h) for h in ([5, 5], [0, 0], [24, 24], [24, 0])]
+        for rule in (0, 2):                                         # a deny rule and an allow rule
+            for f, v in cases:
+                with self.subTest(rule=rule, field=f, value=v):
+                    p = json.loads(json.dumps(pol))
+                    p["rules"][rule][f] = v
+                    with self.assertRaises(PolicyError):
+                        parse_policy(json.dumps(p).encode())
+            p = json.loads(json.dumps(pol))
+            p["rules"][rule].update(approver_roles=["risk"], days=["mon"], hours_utc=[0, 24])
             parse_policy(json.dumps(p).encode())
 
     def test_tool_field_is_signed(self):
@@ -325,6 +460,37 @@ class HTTPGateway(Base):
                 self.assertLess(len(out["error"]["message"]), 200)
         data, h = self.signed("support-1", "/v1/redact", {"text": "hello"}, "support-chat")
         self.assertEqual(self.post("/v1/redact", data, h), (200, {"entities": [], "text": "hello"}))
+
+    def raw(self, head: str, body: bytes = b"") -> str:
+        """Send exact bytes, keep the connection open, return the status line."""
+        with socket.create_connection(self.srv.server_address, timeout=10) as s:
+            s.sendall(head.replace("\n", "\r\n").encode() + b"\r\n" + body)
+            return s.makefile("rb").readline().decode()
+
+    def test_body_length_is_settled_before_reading(self):
+        """Proves a POST without exactly one plain, bounded length is answered at once, before any signature
+        exists to check. A negative length used to read until the sender stopped, with no limit."""
+        for name, head, code in (("negative", "Content-Length: -1\n", 400), ("word", "Content-Length: abc\n", 400),
+                                 ("plus sign", "Content-Length: +5\n", 400), ("empty", "Content-Length:\n", 400),
+                                 ("twice", "Content-Length: 2\nContent-Length: 2\n", 400),
+                                 ("list", "Content-Length: 2, 2\n", 400), ("missing", "", 411),
+                                 ("huge", "Content-Length: 99999999999\n", 413),
+                                 ("chunked", "Transfer-Encoding: chunked\n", 501),
+                                 ("chunked and length", "Transfer-Encoding: chunked\nContent-Length: 2\n", 501),
+                                 ("valid, unsigned", "Content-Length: 0\n", 401)):
+            with self.subTest(name):
+                self.assertIn(f" {code} ", self.raw(f"POST /v1/redact HTTP/1.1\n{head}"))
+        self.assertIn(" 200 ", self.raw("GET /healthz HTTP/1.1\n"))
+
+    def test_stalled_body_times_out(self):
+        """Proves a sender that promises a body and goes quiet gets a 408 instead of holding a thread forever."""
+        with mock.patch("huddlekey.gateway.READ_TIMEOUT_S", 0.3):
+            srv = make_server(Gateway(self.fw), "127.0.0.1", 0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with mock.patch.object(self, "srv", srv):
+            self.assertIn(" 408 ", self.raw("POST /v1/redact HTTP/1.1\nContent-Length: 50\n", b"{"))
 
     def test_endpoints_and_auth(self):
         body = {"messages": [{"role": "system", "content": "Customer C-9 paid with card 4111111111111111."},

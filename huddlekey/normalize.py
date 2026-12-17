@@ -14,6 +14,8 @@ Rewrites, in order:
      decimal digits (fullwidth, Devanagari, Arabic-Indic, ...) to ASCII; fold
      fullwidth letters and symbols (NFKC) and common Cyrillic/Greek homoglyphs
      to Latin; fold Unicode dashes and spaces to '-' and ' '
+     JSON escapes are read as the character they stand for, so the "n" of a
+     "\\n" does not glue itself to the number after it
   2. spelled-out digits: a run of number words ("four one one one", "double
      five", mixed with digit groups) of 9 or more digits becomes the digits
   3. look-alike letters inside long digit runs: O/o -> 0, l/I -> 1
@@ -55,6 +57,7 @@ TLDS = {"com", "org", "net", "edu", "gov", "mil", "int", "io", "co", "ai", "app"
         "dk", "fi", "pl", "ie", "be", "at", "nz", "sg", "za", "mx", "kr", "eu", "tech", "cloud", "online"}
 MAIL_CUE = re.compile(r"(?i)\b(?:e-?mail(?:ed)?|mail|write|wrote|contact|reach|reply|send|sent|cc|address)\b")
 
+_ESCAPE = re.compile(r"(?<!\\)\\+(?:u([0-9a-fA-F]{4})|[bfnrt])")
 _NUMWORD = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
 _ITEM = r"(?:(?:double|triple)[ -]+" + _NUMWORD + r"|" + _NUMWORD + r"|\d{1,6})"
 _SPELLED = re.compile(r"(?i)(?<![\w])" + _ITEM + r"(?:(?:[ ,-]+|,\s*)" + _ITEM + r")+(?![\w])")
@@ -164,6 +167,10 @@ def _rewrite(chars: list[str], src: list[tuple[int, int]], rx: re.Pattern, fn) -
     return out_c, out_s
 
 
+def _escape(m: re.Match) -> str:
+    return "".join(_chars(chr(int(m.group(1), 16)))[0]) if m.group(1) else " "
+
+
 def _spelled(m: re.Match) -> str | None:
     items = re.findall(r"(?i)(?:double|triple)[ -]+" + _NUMWORD + r"|" + _NUMWORD + r"|\d+", m.group())
     words = sum(1 for it in items if not it.isdigit())
@@ -226,6 +233,8 @@ _HINT_EMAIL = re.compile(r"(?i)\bdot\b|[\[\(\{<] *at *[\]\)\}>]|\s@|@\s| at [\w-
 
 def normalize(text: str) -> Normalized:
     chars, src = _chars(text)
+    if "\\" in text:
+        chars, src = _rewrite(chars, src, _ESCAPE, _escape)
     cur = text if src is None else "".join(chars)
     if _HINT_SPELLED.search(cur):
         chars, src = _rewrite(chars, src, _SPELLED, _spelled)

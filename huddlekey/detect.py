@@ -34,6 +34,7 @@ import json
 import math
 import re
 import unicodedata
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 
@@ -353,10 +354,10 @@ class Detector:
                     out.append(self._mk("PAN", spec, s, e, text[s:e], digits[i:found]))
                     i = found
                 else:
-                    nxt = [k for k in starts if k > i]
-                    if not nxt:
+                    k = bisect_right(starts, i)    # a search, not a list: long digit runs made this quadratic
+                    if k == len(starts):
                         break
-                    i = nxt[0]
+                    i = starts[k]
         return out
 
     def _ssn(self, text, spec):

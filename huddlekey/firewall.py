@@ -1,18 +1,18 @@
 """Phase 3: the AI data firewall.
 
-Inbound, every text field of a chat request (messages, content parts, tool
-results, tool-call arguments) is scanned and each sensitive value is replaced by
-a Huddlekey token with a typed surface form the model can reason about:
+Inbound, every string, number and key of a chat request is scanned, whatever
+field it is in, and each sensitive value is replaced by a Huddlekey token with a
+typed surface form the model can reason about:
 
     [PAN_tok_<32 base32>]          vault token, class pan
     [PAN_1111_tok_<32 base32>]     same, with a last-4 hint (config switch, off by default)
     6117768046001345               FF1 token, where the config asks for format preservation
     [SECRET_redacted_<8 hex>]      irreversible: secrets are never stored, only labelled
 
-Outbound, the model's text is scanned again (raw values a model produces are
-tokenized too), and tokens are turned back into values only when the caller
-asks and KAUTILYA allows (caller identity, tenant, purpose, class, and for agent
-tools the tool name). The model's text never decides anything: it cannot set the
+Outbound, the whole reply is scanned the same way (raw values a model produces
+are tokenized too), and tokens in the message text are turned back into values
+only when the caller asks and KAUTILYA allows (caller identity, tenant, purpose,
+class, and for agent tools the tool name). The model's text never decides anything: it cannot set the
 caller, the purpose, the tool or the token class, so an instruction injected
 into a document or a tool result has nothing to pull on.
 
@@ -40,6 +40,7 @@ BARE_RE = re.compile(r"(?<![A-Za-z0-9_])tok_[a-z2-7]{32}(?![a-z0-9])")
 REDACTED_RE = re.compile(r"\[[A-Z][A-Z0-9_]*_redacted_[0-9a-f]{8}\]")
 DIGITS_RE = re.compile(r"(?<!\d)\d{6,19}(?!\d)")
 MASK = "\x00"
+PROSE_KEYS = ("content", "text")   # their names say nothing about the value ("text" is also a phone cue)
 
 
 class FirewallError(Exception):
@@ -278,18 +279,14 @@ class Firewall:
         if body.get("stream"):
             raise FirewallError("streaming is not supported: the whole answer is scanned before release")
         cache: dict = {}
-        up = copy.deepcopy(body)
-        inbound = []
-        for msg in up["messages"]:
-            inbound += self._redact_message(msg, tenant, "chat-in", cache)
+        up, inbound = self.clean(body, tenant, "chat-in", cache)
         self.b.commit()   # every token in the request is durable before it leaves
         resp = self.upstream.complete(up)
         # Outbound pass 1: raw values the model produced become tokens too.
-        caught = []
+        resp, caught = self.clean(resp, tenant, "chat-out", cache)
         texts, slots = [], []
         for ch in resp.get("choices", []):
             msg = ch.get("message") or {}
-            caught += self._redact_message(msg, tenant, "chat-out", cache)
             if isinstance(msg.get("content"), str):
                 texts.append(msg["content"])
                 slots.append(msg)
@@ -312,26 +309,40 @@ class Firewall:
         resp["bulla"] = info     # deprecated alias of "huddlekey", removed in the next release
         return resp
 
-    def _redact_message(self, msg: dict, tenant: str, via: str, cache: dict) -> list[dict]:
-        ents = []
+    def clean(self, obj, tenant: str, via: str, cache: dict) -> tuple[object, list[dict]]:
+        """A copy of a JSON value with every sensitive value tokenized, and the entities found.
+        The caller must call `self.b.commit()` before the copy leaves the firewall."""
+        ents: list[dict] = []
+        out = self._clean(obj, tenant, via, cache, ents)
+        if ents:
+            # Again with what was found, for a bare copy that came before the one the detector knew.
+            out = self._clean(out, tenant, via, cache, ents)
+        return out, ents
 
-        def red(s):
-            r = self.redact(s, tenant, via, cache, commit=False)
-            ents.extend(r.entities)
-            return r.text
-
-        c = msg.get("content")
-        if isinstance(c, str):
-            msg["content"] = red(c)
-        elif isinstance(c, list):
-            for part in c:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    part["text"] = red(part["text"])
-        for tc in msg.get("tool_calls") or []:
-            fn = tc.get("function") or {}
-            if isinstance(fn.get("arguments"), str):
-                fn["arguments"] = red(fn["arguments"])
-        return ents
+    def _clean(self, obj, tenant: str, via: str, cache: dict, ents: list[dict], key: str = ""):
+        """No field is exempt, so a field nobody thought of is scanned too. Equal values get
+        equal tokens, so an id that is replaced still matches its other uses."""
+        if obj is None or isinstance(obj, bool) or (isinstance(obj, int) and -1000 < obj < 1000):
+            return obj    # three digits identify nothing, and replies can hold long arrays of byte values
+        if isinstance(obj, (str, int, float)):
+            # Once alone, once after its key: "078051120" is an SSN only next to "ssn".
+            for cue in ("", f"{key}: ") if key and key not in PROSE_KEYS else ("",):
+                r = self.redact(f"{cue}{obj}", tenant, via, cache, commit=False)
+                if r.entities:
+                    ents.extend(r.entities)
+                    obj = r.text.removeprefix(cue)
+            return obj
+        if isinstance(obj, list):
+            return [self._clean(x, tenant, via, cache, ents, key) for x in obj]
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                k = self._clean(k, tenant, via, cache, ents)
+                if k in out:
+                    raise FirewallError("two keys of one object hold the same sensitive value")
+                out[k] = self._clean(v, tenant, via, cache, ents, str(k))
+            return out
+        raise FirewallError(f"cannot scan a {type(obj).__name__}; only JSON values pass the firewall")
 
     # --- tools (MCP-style guard) -----------------------------------------------
     def register_tool(self, name: str, fn) -> None:
@@ -430,8 +441,8 @@ class MockLLM:
         for m in msgs:
             c = m.get("content")
             if isinstance(c, list):
-                c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
-            texts.append((m.get("role"), c or ""))
+                c = " ".join(p["text"] for p in c if isinstance(p, dict) and isinstance(p.get("text"), str))
+            texts.append((m.get("role"), c if isinstance(c, str) else ""))
         question = next((c for r, c in reversed(texts) if r == "user"), "")
         context = "\n".join(c for _, c in texts)
         tools = [t.get("function", {}) for t in body.get("tools", []) if isinstance(t, dict)]

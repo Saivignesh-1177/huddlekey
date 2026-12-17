@@ -19,3 +19,4 @@ keyring.sealed
 keyring.tmp
 custody.json
 custody-attempts.jsonl
+custody-attempts.unreadable

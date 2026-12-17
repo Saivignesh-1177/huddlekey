@@ -26,7 +26,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from . import hufu
+from . import hufu, strictjson
 from .compat import default_home, getenv
 from .core import Huddlekey, CommitmentMismatch, KeyringRollback
 from .ff1 import FF1Error
@@ -211,8 +211,12 @@ def _verify(home: Path, args) -> int:
     rep = led.verify(pinned_fp=args.pin)
     out = {"ok": rep.ok, "entries": rep.size, "root": rep.root, "ledger_key_fp": man["ledger_key_fp"],
            "first_bad_seq": rep.first_bad_seq, "problems": rep.problems, "ms": round(rep.seconds * 1000, 2)}
-    if args.receipt:
-        out["receipt_ok"] = led.check_receipt(json.loads(args.receipt))
+    if args.receipt is not None:
+        try:
+            out["receipt_ok"] = led.check_receipt(strictjson.loads(args.receipt))
+        except ValueError as exc:
+            _err(f"--receipt is not usable: {exc}")
+            return 2
     print(json.dumps(out, indent=2))
     return 0 if rep.ok and out.get("receipt_ok", True) else 1
 
@@ -246,15 +250,15 @@ def run_command(args, b: Huddlekey) -> int:
     elif args.cmd == "detokenize":
         try:
             caller, key = load_key_file(Path(args.key) if args.key else b.home / "callers" / f"{args.caller}.key")
-        except (OSError, ValueError, KeyError) as exc:
-            _err(f"cannot read caller key file ({exc.__class__.__name__})")
+            who, akey = load_key_file(Path(args.approver_key)) if args.approver_key else (None, None)
+        except (OSError, ValueError) as exc:
+            _err(f"cannot read caller key file: {exc}")
             return 2
         if caller != args.caller:
             _err(f"key file belongs to {caller!r}, not {args.caller!r}")
             return 2
         req = make_request(caller, key, args.tenant, args.purpose, args.tokens)
-        if args.approver_key:
-            who, akey = load_key_file(Path(args.approver_key))
+        if who:
             req = approve(req, who, akey)
         d = Gate(b).detokenize(req)
         print(json.dumps({"decision": {"allow": d.allow, "rule": d.rule, "reason": d.reason, "seq": d.seq},
@@ -342,7 +346,7 @@ def _ai_command(args, b: Huddlekey) -> int:
         except FirewallError as exc:
             _err(str(exc))
             return 2
-        print(json.dumps({"answer": r["choices"][0]["message"].get("content"), "retrieved": r["retrieved"],
+        print(json.dumps({"answer": (r["choices"][0].get("message") or {}).get("content"), "retrieved": r["retrieved"],
                           "huddlekey": r["huddlekey"]}))
     elif args.cmd in ("gateway", "serve"):
         import signal

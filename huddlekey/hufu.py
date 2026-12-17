@@ -150,10 +150,12 @@ def load_share(path: Path) -> Share:
     path = Path(path)
     try:
         d = strictjson.loads(path.read_text(encoding="utf-8"))
-        if d.get("format") != SHARE_FORMAT:
+        if not isinstance(d, dict) or d.get("format") != SHARE_FORMAT:
             raise ValueError("format")
-        return Share(path, d["set"], d["set_id"], d["custodian"], int(d["x"]), int(d["t"]),
-                     int(d["n"]), bytes(unb64(d["y"])))
+        names, nums = [d[k] for k in ("set", "set_id", "custodian")], [d[k] for k in ("x", "t", "n")]
+        if not all(isinstance(v, str) for v in names) or not all(type(v) is int for v in nums):
+            raise TypeError("field type")
+        return Share(path, *names, *nums, bytes(unb64(d["y"])))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ShareError(f"{path.name}: not a readable share file ({exc.__class__.__name__})",
                          [path.name]) from None

@@ -30,13 +30,14 @@ import hmac
 import json
 import re
 import secrets
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import strictjson
 from .compat import gateway_headers
-from .firewall import Firewall, FirewallError
+from .firewall import Firewall, FirewallError, UpstreamError
 from .keyring import Sealed
 
 HTTP_DOMAIN = b"bulla/gateway/http/v1\n"
@@ -84,10 +85,10 @@ class Gateway:
             raise PermissionError("unknown caller or bad header values")
         expect = hmac.new(bytes(c["key"]), _canon(method, path, caller, purpose, d, ts, nonce, body),
                           hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expect, sig):
+        if not hmac.compare_digest(expect.encode(), sig.encode()):
             raise PermissionError("bad signature")
         now = self.clock()
-        if abs(now - ts) > WINDOW_S:
+        if not now - WINDOW_S <= ts <= now + WINDOW_S:    # compared, not subtracted: ts can be too big for a float
             raise PermissionError("stale request")
         with self.lock:
             if (caller, nonce) in self.nonces:
@@ -112,7 +113,11 @@ class Gateway:
 
     def handle(self, method: str, path: str, headers, body: bytes) -> tuple[int, dict | str]:
         t0 = time.perf_counter()
-        code, out = self._handle(method, path, headers, body)
+        try:
+            code, out = self._handle(method, path, headers, body)
+        except Exception as exc:  # noqa: BLE001  (a tool or the disk failed: answer, and release nothing)
+            print(f"huddlekey: {type(exc).__name__} while answering {method}", file=sys.stderr)
+            code, out = 500, {"error": {"message": "internal error"}}
         route = path if path in ROUTES else "other"
         self.metrics.inc("huddlekey_http_requests_total", route, str(code))
         if route.startswith("/v1/"):
@@ -167,8 +172,12 @@ class Gateway:
                 return 400, {"error": {"message": "need tool and arguments"}}
             out = self.fw.tool_call(caller, purpose, tool, req["arguments"])
             return (200 if out["allowed"] else 403), out
+        except UpstreamError as exc:
+            return 502, {"error": {"message": str(exc), "type": "upstream"}}
         except FirewallError as exc:
             return 400, {"error": {"message": str(exc)}}
+        except UnicodeEncodeError:
+            return 400, {"error": {"message": "a string holds half of a character pair"}}
         except Sealed:
             return 503, {"error": {"message": "sealed"}}
 

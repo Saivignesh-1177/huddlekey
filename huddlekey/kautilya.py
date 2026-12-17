@@ -66,6 +66,10 @@ class PolicyError(ValueError):
     pass
 
 
+class KeyFileError(ValueError):
+    pass
+
+
 def _canon(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
 
@@ -169,8 +173,14 @@ def approve(req: dict, approver: str, key: bytes) -> dict:
 
 def load_key_file(path: Path) -> tuple[str, bytes]:
     import base64
-    d = json.loads(Path(path).read_text(encoding="utf-8"))
-    return d["caller"], base64.b64decode(d["key"])
+    try:
+        d = strictjson.loads(Path(path).read_text(encoding="utf-8"))
+        caller, key = d["caller"], base64.b64decode(d["key"], validate=True)
+    except (ValueError, KeyError, TypeError):
+        caller = key = None
+    if not (isinstance(caller, str) and caller and key):
+        raise KeyFileError(f"{Path(path).name} is not a caller key file")
+    return caller, key
 
 
 def write_key_file(path: Path, caller: str, key: bytes) -> None:

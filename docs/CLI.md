@@ -5,7 +5,7 @@ All commands, as `python -m huddlekey --help` lists them, with the flags I use m
 ```
 python -m huddlekey init                                   # 3-of-5 custody, 4-of-5 recovery; prints share paths and key fingerprint
 python -m huddlekey status                                 # no shares needed
-python -m huddlekey verify [--pin FP] [--receipt JSON]     # no shares needed; exit 1 on any problem
+python -m huddlekey verify [--pin FP] [--receipt JSON]     # no shares needed; exit 1 on any problem, 2 if the receipt is not one
 
 S="--share .huddlekey/custodians/custodian-1.share --share .huddlekey/custodians/custodian-3.share --share .huddlekey/custodians/custodian-5.share"
 python -m huddlekey $S caller-add support-1 --role support --tenant acme    # writes .huddlekey/callers/support-1.key

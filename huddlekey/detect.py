@@ -34,6 +34,7 @@ import json
 import math
 import re
 import unicodedata
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 
@@ -128,7 +129,9 @@ def entropy(s: str) -> float:
 _PAN_RUN = re.compile(r"(?<![\w.])\d(?:[ -]?\d){12,}(?!\w)")
 _SSN_SEP = re.compile(r"(?<![\w-])(\d{3})([- ])(\d{2})\2(\d{4})(?![\w-])")
 _SSN_BARE = re.compile(r"(?<![\w-])(\d{3})(\d{2})(\d{4})(?![\w-])")
-_SSN_CTX = re.compile(r"(?i)(?:\bssn|social security|soc\.? ?sec|ss#|ss no)\b")
+# also as a field name: customer_ssn, customerSsn, social_security_number, socialSecurityNumber
+_SSN_CTX = re.compile(r"(?i)(?:(?<![a-z])ssn|(?-i:(?<=[a-z])S(?:sn|SN))|social[ _-]?security(?:[ _-]?(?:number|num|no))?"
+                      r"|soc\.?[ _]?sec|(?<![a-z])ss[ _]no)(?![a-z])|(?i:ss#)")
 _EMAIL = re.compile(r"(?<![\w.+%-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@"
                     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?![\w-])")
 _NANP = re.compile(r"(?<![\w+])(?:(?P<p>\+?1)[ .-]?)?(?:\((?P<a1>[2-9]\d{2})\) ?|(?P<a2>[2-9]\d{2})[ .-])"
@@ -317,8 +320,10 @@ class Detector:
                     cands.append(Match(t, spec["cls"], s, e, v, norm, spec["priority"]))
         cands.sort(key=lambda m: (-m.priority, -(m.end - m.start), m.start))
         taken: list[Match] = []
+        used = bytearray(len(text))    # one mark per character, so thousands of matches stay linear
         for m in cands:
-            if all(m.end <= o.start or m.start >= o.end for o in taken):
+            if not any(used[m.start:m.end]):
+                used[m.start:m.end] = b"\1" * (m.end - m.start)
                 taken.append(m)
         taken.sort(key=lambda m: m.start)
         return taken
@@ -353,10 +358,10 @@ class Detector:
                     out.append(self._mk("PAN", spec, s, e, text[s:e], digits[i:found]))
                     i = found
                 else:
-                    nxt = [k for k in starts if k > i]
-                    if not nxt:
+                    k = bisect_right(starts, i)    # a search, not a list: long digit runs made this quadratic
+                    if k == len(starts):
                         break
-                    i = nxt[0]
+                    i = starts[k]
         return out
 
     def _ssn(self, text, spec):

@@ -70,6 +70,11 @@ def _canon(obj) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _names(v) -> bool:
+    """A non-empty list of non-empty strings. A bare string would match by substring."""
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x for x in v)
+
+
 # --- policy file -------------------------------------------------------------
 _LIST_FIELDS = ("roles", "tenants", "classes", "purposes")
 
@@ -106,19 +111,20 @@ def parse_policy(raw: bytes) -> dict:
         if r.get("effect") not in ("allow", "deny"):
             raise PolicyError(f"{rid}: effect must be allow or deny")
         for f in _LIST_FIELDS:
-            v = r.get(f)
-            if not isinstance(v, list) or not v or not all(isinstance(x, str) for x in v):
+            if not _names(r.get(f)):
                 raise PolicyError(f"{rid}: {f} must be a non-empty list of strings (use [\"*\"] for any)")
         if "hours_utc" in r:
             h = r["hours_utc"]
             if not (isinstance(h, list) and len(h) == 2 and all(isinstance(x, int) and 0 <= x <= 24 for x in h)):
                 raise PolicyError(f"{rid}: hours_utc must be [start, end] with 0..24")
-        if "tools" in r and not (isinstance(r["tools"], list) and r["tools"]
-                                 and all(isinstance(x, str) and x for x in r["tools"])):
-            raise PolicyError(f"{rid}: tools must be a non-empty list of strings")
+            if h != [0, 24] and h[0] % 24 == h[1] % 24:
+                raise PolicyError(f"{rid}: hours_utc {h} covers no hour, so the rule would never apply")
+        for f in ("tools", "approver_roles", "days"):
+            if f in r and not _names(r[f]):
+                raise PolicyError(f"{rid}: {f} must be a non-empty list of strings")
         if "reveal" in r and (r["effect"] != "allow" or r["reveal"] not in REVEALS):
             raise PolicyError(f"{rid}: reveal is for allow rules and must be one of {REVEALS}")
-        if "days" in r and not (isinstance(r["days"], list) and set(r["days"]) <= set(DAYS)):
+        if "days" in r and not set(r["days"]) <= set(DAYS):
             raise PolicyError(f"{rid}: days must be from {DAYS}")
         if r["effect"] == "allow":
             if not isinstance(r.get("max_records"), int) or r["max_records"] < 1:

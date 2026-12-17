@@ -58,7 +58,7 @@ Every command is in [docs/CLI.md](docs/CLI.md).
 
 Rerun on 2026-12-07 for this README (Python 3.13.2, Windows 11, Intel Core i5-9300H laptop, 8 GB RAM).
 
-**Tests:** `python -m unittest discover -s tests -t .` gives `Ran 172 tests ... OK (skipped=3)`. The skips are the
+**Tests:** `python -m unittest discover -s tests -t .` gave `Ran 172 tests ... OK (skipped=3)`. The skips are the
 SoftHSM2 test (no HSM library here) and two tests that need the optional cloud SDKs. Inside them:
 
 | Check | Result |
@@ -161,6 +161,7 @@ The full list, phase by phase, is in [docs/LIMITS.md](docs/LIMITS.md). The ones 
 - **The gate (and the gateway) hold every caller's HMAC key,** so a compromised unsealed gate can impersonate callers.
 - **Time trusts the local clock, and purpose is caller-asserted:** signed and logged, not verified.
 - **Regex detection misses things:** 52 of 156 obfuscated values still reach the model, and names, addresses and free text are not detected at all.
+- **Images, audio and files are not opened:** a photo of a card goes to the model as it is.
 - **Injection can still choose within an entitlement:** it cannot change the caller, purpose, class or tool, but it can make the model mention records the caller is allowed to see.
 - **No key provider was tested against the live service,** the container image was never built and the manifest never applied.
 - **One replica.** The ledger has one writer.

@@ -47,6 +47,7 @@ A guided tour for someone reading the code for the first time, or preparing to t
     - `redact`: mask tokens already issued, scan, `_sweep` for other copies of found values, then `_replace` (reuse by commitment, or mint).
     - `find_tokens`: the only way text becomes a token again. A string counts only if the ledger shows it was issued to this tenant, and its type comes from the ledger class.
     - `reveal`: builds and signs the KAUTILYA request for the caller, one per class, all or nothing within a class.
+    - `clean`: the walk over a whole request or reply. No field is exempt.
     - `chat` and `tool_call`: the two outbound paths. Note that `chat` never reveals tool-call arguments.
     - `MockLLM`: the gullible model the eval and demo attack with.
 13. **`huddlekey/gateway.py`**: `sign_http` and `Gateway.authenticate` (what is inside the signature), then `handle`.

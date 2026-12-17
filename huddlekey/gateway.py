@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import threading
 import time
@@ -41,6 +42,7 @@ from .keyring import Sealed
 HTTP_DOMAIN = b"bulla/gateway/http/v1\n"
 MAX_BODY = 1 << 20
 WINDOW_S = 120
+READ_TIMEOUT_S = 30    # shortcut: per read, not per request; put a proxy in front if slow senders matter
 
 
 def _canon(method, path, caller, purpose, detok, ts, nonce, body: bytes) -> bytes:
@@ -176,13 +178,28 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8088) -> Threa
         server_version = "huddlekey-gateway"
         sys_version = ""
 
-        def _go(self):
-            n = int(self.headers.get("Content-Length") or 0)
+        timeout = READ_TIMEOUT_S
+
+        def _answer(self) -> tuple[int, dict | str]:
+            # Nothing is authenticated yet, so the length is settled before a byte of the body is read.
+            if "Transfer-Encoding" in self.headers:
+                return 501, {"error": {"message": "Transfer-Encoding is not supported; send Content-Length"}}
+            lengths = self.headers.get_all("Content-Length") or (["0"] if self.command == "GET" else [])
+            if not lengths:
+                return 411, {"error": {"message": "Content-Length is required"}}
+            if len(lengths) > 1 or not re.fullmatch("[0-9]{1,20}", lengths[0]):
+                return 400, {"error": {"message": "Content-Length must be given once, as a whole number"}}
+            n = int(lengths[0])
             if n > MAX_BODY:
-                code, out = 413, {"error": {"message": "body too large"}}
-            else:
-                body = self.rfile.read(n) if n else b""
-                code, out = gw.handle(self.command, self.path, dict(self.headers), body)
+                return 413, {"error": {"message": "body too large"}}
+            try:
+                body = self.rfile.read(n)
+            except TimeoutError:
+                return 408, {"error": {"message": "the body did not arrive in time"}}
+            return gw.handle(self.command, self.path, dict(self.headers), body)
+
+        def _go(self):
+            code, out = self._answer()
             if isinstance(out, str):
                 data, ctype = out.encode(), "text/plain; version=0.0.4; charset=utf-8"
             else:

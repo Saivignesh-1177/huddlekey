@@ -31,6 +31,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from . import strictjson
 from .detect import CONFIG_FILE, Detector, Match
 from .kautilya import Decision, Gate, make_request
 
@@ -341,7 +342,10 @@ class Firewall:
         for this caller and purpose; run the tool if it is registered here; tokenize
         its result before it goes back to the agent (and so to the model)."""
         tenant = self.tenant_of(caller)
-        args = json.loads(arguments) if isinstance(arguments, str) else copy.deepcopy(arguments)
+        try:
+            args = strictjson.loads(arguments) if isinstance(arguments, str) else copy.deepcopy(arguments)
+        except ValueError as exc:
+            raise FirewallError(f"tool arguments are not usable JSON: {exc}") from None
         strings: list[str] = []
         _walk(args, strings.append)
         tokens = [f for s in strings for f in self.find_tokens(s, tenant)]

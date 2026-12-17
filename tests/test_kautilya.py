@@ -7,6 +7,7 @@ import random
 import unittest
 from pathlib import Path
 
+from huddlekey import strictjson
 from huddlekey.kautilya import Gate, PolicyError, approve, make_request, parse_policy
 from tests.helpers import TempHuddlekey
 
@@ -208,6 +209,25 @@ class PolicyParsing(unittest.TestCase):
                 parse_policy(json.dumps(c).encode())
         with self.assertRaises(PolicyError):
             parse_policy(b"{not json")
+
+    def test_deep_nesting_and_rules_of_the_wrong_kind_are_refused(self):
+        """Proves a policy nested past the limit, or with a rule that is not an object, is refused as a policy
+        error, so the policy in force stays. Both used to end in a traceback."""
+        for raw in (b"[" * 100_000 + b"]" * 100_000, b'{"a":' * 100_000 + b"1" + b"}" * 100_000):
+            with self.assertRaisesRegex(PolicyError, "nested too deeply"):
+                parse_policy(raw)
+        for rule in (1, None, "allow", []):
+            p = self.base(); p["rules"].append(rule)
+            with self.subTest(rule), self.assertRaisesRegex(PolicyError, "every rule must be a JSON object"):
+                parse_policy(json.dumps(p).encode())
+
+    def test_the_depth_limit_is_exact(self):
+        """Proves 64 levels are read and 65 are refused, for lists and for objects."""
+        for a, b in (("[", "]"), ('{"a":', "}")):
+            ok = a * strictjson.MAX_DEPTH + "1" + b * strictjson.MAX_DEPTH
+            self.assertEqual(strictjson.loads(ok), json.loads(ok))
+            with self.assertRaisesRegex(ValueError, "more than 64 levels"):
+                strictjson.loads(a + ok + b)
 
 
 class Fuzz(unittest.TestCase):

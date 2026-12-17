@@ -101,6 +101,12 @@ class Config(unittest.TestCase):
             with self.assertRaises(ConfigError, msg=c):
                 Detector.parse_config(json.dumps(c).encode())
 
+    def test_unusable_config_is_refused(self):
+        """Proves deep nesting and a custom or dictionary section that is not a list are config errors, not crashes."""
+        for raw in (b"[" * 100_000 + b"]" * 100_000, b'{"custom": 1}', b'{"custom": null}', b'{"dictionaries": {"a": 1}}'):
+            with self.subTest(raw[:20]), self.assertRaises(ConfigError):
+                Detector.parse_config(raw)
+
 
 if __name__ == "__main__":
     unittest.main()

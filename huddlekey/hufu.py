@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import shamir
+from . import shamir, strictjson
 from .keyring import Keyring, b64, enc, public_key_fp, unb64
 
 SHARE_FORMAT = "bulla-share/1"
@@ -149,7 +149,7 @@ def init(home: Path, t: int = 3, n: int = 5, rt: int = 4, rn: int = 5, provider=
 def load_share(path: Path) -> Share:
     path = Path(path)
     try:
-        d = json.loads(path.read_text(encoding="utf-8"))
+        d = strictjson.loads(path.read_text(encoding="utf-8"))
         if d.get("format") != SHARE_FORMAT:
             raise ValueError("format")
         return Share(path, d["set"], d["set_id"], d["custodian"], int(d["x"]), int(d["t"]),

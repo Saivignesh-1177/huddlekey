@@ -1,0 +1,8 @@
+# Optional key-provider SDKs (Phase 4). Install only the one you use; Huddlekey
+# imports each lazily, and the core install (requirements.txt) never needs them.
+# The vault-transit provider (OpenBao / HashiCorp Vault) needs nothing extra: it
+# speaks HTTP through urllib.
+boto3==1.44.23                 # --kms aws-kms
+azure-keyvault-keys==4.12.0    # --kms azure-kv
+azure-identity==1.27.1         # --kms azure-kv (DefaultAzureCredential)
+python-pkcs11==0.10.1          # --kms pkcs11 (an HSM, or SoftHSM2 for testing)

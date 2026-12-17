@@ -1,0 +1,503 @@
+"""Phase 3: the AI data firewall.
+
+Inbound, every text field of a chat request (messages, content parts, tool
+results, tool-call arguments) is scanned and each sensitive value is replaced by
+a Huddlekey token with a typed surface form the model can reason about:
+
+    [PAN_tok_<32 base32>]          vault token, class pan
+    [PAN_1111_tok_<32 base32>]     same, with a last-4 hint (config switch, off by default)
+    6117768046001345               FF1 token, where the config asks for format preservation
+    [SECRET_redacted_<8 hex>]      irreversible: secrets are never stored, only labelled
+
+Outbound, the model's text is scanned again (raw values a model produces are
+tokenized too), and tokens are turned back into values only when the caller
+asks and KAUTILYA allows (caller identity, tenant, purpose, class, and for agent
+tools the tool name). The model's text never decides anything: it cannot set the
+caller, the purpose, the tool or the token class, so an instruction injected
+into a document or a tool result has nothing to pull on.
+
+Tool calls the model emits keep their tokens. An agent asks the ToolGuard to
+run a tool; the guard detokenizes the arguments only if the policy allows that
+tool for that caller and purpose, and tokenizes whatever the tool returns.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+
+from .detect import CONFIG_FILE, Detector, Match
+from .kautilya import Decision, Gate, make_request
+
+SURFACE_RE = re.compile(r"\[(?P<type>[A-Z][A-Z0-9]*(?:_[A-Z][A-Z0-9]*)?)(?:_(?P<hint>\d{4}))?_(?P<tok>tok_[a-z2-7]{32})\]")
+BARE_RE = re.compile(r"(?<![A-Za-z0-9_])tok_[a-z2-7]{32}(?![a-z0-9])")
+REDACTED_RE = re.compile(r"\[[A-Z][A-Z0-9_]*_redacted_[0-9a-f]{8}\]")
+DIGITS_RE = re.compile(r"(?<!\d)\d{6,19}(?!\d)")
+MASK = "\x00"
+
+
+class FirewallError(Exception):
+    pass
+
+
+@dataclass
+class Found:
+    """An issued token found in text."""
+    start: int
+    end: int
+    token: str
+    type: str
+
+
+@dataclass
+class Redaction:
+    text: str
+    entities: list[dict] = field(default_factory=list)   # type, cls, surface, token (no values)
+    new_tokens: int = 0
+
+
+def _count(items, key="type") -> dict:
+    out: dict[str, int] = {}
+    for it in items:
+        out[it[key]] = out.get(it[key], 0) + 1
+    return dict(sorted(out.items()))
+
+
+class Firewall:
+    def __init__(self, huddlekey, config: dict | None = None, gate: Gate | None = None, upstream=None,
+                 durable_log: bool = True):
+        self.b = huddlekey
+        if config is None:
+            config = self._pinned_config()
+        self.detector = Detector(config)
+        self.reuse = self.detector.cfg["reuse_tokens"]
+        self.gate = gate or Gate(huddlekey)
+        self.upstream = upstream
+        self.tools: dict[str, callable] = {}
+        self._mint_lock = threading.Lock()
+
+    def _pinned_config(self) -> dict | None:
+        """Use the config pinned in the sealed keyring. An edited file fails closed;
+        no pin means the built-in defaults (every detector on)."""
+        pinned = self.b.keyring.firewall_sha256
+        path = self.b.home / CONFIG_FILE
+        if pinned is None:
+            return None
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raise FirewallError(f"{CONFIG_FILE} is pinned but missing") from None
+        if hashlib.sha256(raw).hexdigest() != pinned:
+            raise FirewallError(f"{CONFIG_FILE} does not match the hash pinned in the keyring (edited on disk?)")
+        return json.loads(raw)
+
+    # --- identity ------------------------------------------------------------
+    def tenant_of(self, caller: str) -> str:
+        c = self.b.keyring.caller(caller)
+        if c is None:
+            raise FirewallError(f"unknown caller {caller!r}")
+        return c["tenant"]
+
+    # --- finding tokens already issued -------------------------------------------
+    def find_tokens(self, text: str, tenant: str) -> list[Found]:
+        """Tokens this tenant was issued. Strings that look like tokens but were
+        never issued to the tenant (made up, or another tenant's) are ignored."""
+        known = self.b.ledger.commits
+        out: list[Found] = []
+        for m in SURFACE_RE.finditer(text):
+            if (tenant, m.group("tok")) in known:
+                out.append(Found(m.start(), m.end(), m.group("tok"), self._type_of(tenant, m.group("tok"))))
+        taken = [(f.start, f.end) for f in out]
+
+        def free(s, e):
+            return all(e <= a or s >= b for a, b in taken)
+
+        for m in BARE_RE.finditer(text):
+            if (tenant, m.group()) in known and free(m.start(), m.end()):
+                out.append(Found(m.start(), m.end(), m.group(), self._type_of(tenant, m.group())))
+        for m in DIGITS_RE.finditer(text):
+            if (tenant, m.group()) in known and free(m.start(), m.end()):
+                out.append(Found(m.start(), m.end(), m.group(), self._type_of(tenant, m.group())))
+        out.sort(key=lambda f: f.start)
+        return out
+
+    def _type_of(self, tenant: str, token: str) -> str:
+        """The type comes from the ledger's class, never from the surface text, so a
+        model that relabels [PAN_tok_x] as [EMAIL_tok_x] changes nothing."""
+        cls = self.b.ledger.classes.get((tenant, token), "generic")
+        for t, spec in self.detector.types.items():
+            if spec["cls"] == cls:
+                return t
+        return cls.upper()
+
+    # --- redact (inbound, ingest, tool results, and the raw-value pass outbound) --
+    def redact(self, text: str, tenant: str, via: str = "firewall", cache: dict | None = None,
+               commit: bool = True) -> Redaction:
+        """Tokenize every detected value. New tokens are minted with deferred
+        durability and committed once at the end (one vault transaction, one
+        ledger fsync per prompt instead of one per value). With commit=False the
+        caller must call `self.b.commit()` before the text leaves the firewall."""
+        t0 = time.perf_counter()
+        r = self._redact(text, tenant, via, cache)
+        if r.entities and commit:
+            # Also covers reused tokens another thread minted but has not committed yet.
+            self.b.commit()
+            self.b.metrics.observe("huddlekey_op_seconds", time.perf_counter() - t0, "redact")
+        return r
+
+    def _redact(self, text: str, tenant: str, via: str, cache: dict | None) -> Redaction:
+        if not text:
+            return Redaction(text)
+        masked = text
+        for f in self.find_tokens(text, tenant):
+            masked = masked[:f.start] + MASK * (f.end - f.start) + masked[f.end:]
+        for m in REDACTED_RE.finditer(text):
+            masked = masked[:m.start()] + MASK * (m.end() - m.start()) + masked[m.end():]
+        cache = {} if cache is None else cache
+        seen = [Match(t, self.detector.types[t]["cls"], -1, -1, "", n, 0) for (t, n) in cache
+                if t in self.detector.types]
+        matches = self._sweep(masked, self.detector.scan(masked), seen)
+        if not matches:
+            return Redaction(text)
+        out, last, ents, new = [], 0, [], 0
+        for m in matches:
+            surface, token, fresh = self._replace(m, tenant, via, cache)
+            new += fresh
+            out.append(text[last:m.start])
+            out.append(surface)
+            last = m.end
+            ents.append({"type": m.type, "cls": m.cls, "surface": surface, "token": token})
+        out.append(text[last:])
+        return Redaction("".join(out), ents, new)
+
+    @staticmethod
+    def _sweep(text: str, matches: list[Match], seen: list[Match] = ()) -> list[Match]:
+        """Second pass: once a value with 9+ digits is found anywhere in the text,
+        every other copy of its digits is replaced too, whatever the separators
+        and even without the context the detector needed. Otherwise the model
+        would see "[SSN_tok_x] ... 219099999" and could join the two. `seen` carries
+        values found earlier in the same request (other messages)."""
+        extra: list[Match] = []
+        taken = [(m.start, m.end) for m in matches]
+        done = set()
+        for m in list(matches) + list(seen):
+            digits = re.sub(r"\D", "", m.norm)
+            if len(digits) < 9 or digits in done:
+                continue
+            done.add(digits)
+            rx = re.compile(r"(?<!\d)" + r"[ .-]?".join(digits) + r"(?!\d)")
+            for x in rx.finditer(text):
+                if all(x.end() <= a or x.start() >= b for a, b in taken):
+                    taken.append(x.span())
+                    extra.append(Match(m.type, m.cls, x.start(), x.end(), x.group(), m.norm, m.priority))
+        return sorted(matches + extra, key=lambda m: m.start) if extra else matches
+
+    def _replace(self, m: Match, tenant: str, via: str, cache: dict) -> tuple[str, str | None, int]:
+        spec = self.detector.types[m.type]
+        key = (m.type, m.norm)
+        if key in cache:
+            return cache[key]
+        if spec["action"] == "redact":
+            label = self.b.keyring.commitment(tenant, "redact|" + m.cls + "|" + m.norm)[:8]
+            res = (f"[{m.type}_redacted_{label}]", None, 0)
+            cache[key] = res
+            return res
+        mode = spec["mode"]
+        alg = "ff1/aes-256" if mode == "ff1" else "vault/aes-256-gcm"
+        token, fresh = None, 0
+        # Look up and mint under one lock, so two concurrent requests carrying the
+        # same new value still get one token. Minting here is deferred (no fsync),
+        # so the lock is held for microseconds.
+        with self._mint_lock:
+            if self.reuse:
+                commit = self.b.keyring.commitment(tenant, m.norm)
+                token = self.b.ledger.by_commit.get((tenant, m.cls, alg, commit))
+            if token is None:
+                token, _ = self.b.tokenize(m.norm, tenant, mode, m.cls, defer=True, via=via)
+                fresh = 1
+        if mode == "ff1":
+            surface = token
+        elif spec["hint"] == "last4":
+            surface = f"[{m.type}_{m.norm[-4:]}_{token}]"
+        else:
+            surface = f"[{m.type}_{token}]"
+        cache[key] = (surface, token, fresh)
+        return cache[key]
+
+    # --- reveal (outbound) ----------------------------------------------------
+    def reveal(self, texts: list[str], caller: str, purpose: str, tool: str | None = None,
+               by_class: bool = False) -> tuple[list[str], list[Decision]]:
+        """Ask KAUTILYA for the distinct tokens in `texts` and replace the ones it
+        releases (masked if the rule says last4). By default one request covers
+        every token, so it is all or nothing: an injected request for 50 cards
+        does not get the one card the caller was entitled to. With by_class (chat
+        answers), each token class is its own request: a caller allowed to see
+        emails still gets them when the answer also holds a card it may not see.
+        Limits such as max_records still apply per request."""
+        tenant = self.tenant_of(caller)
+        found = [self.find_tokens(t, tenant) for t in texts]
+        tokens = list(dict.fromkeys(f.token for fs in found for f in fs))
+        if not tokens:
+            return texts, []
+        groups: dict[str, list[str]] = {}
+        for tk in tokens:
+            cls = self.b.ledger.classes.get((tenant, tk), "generic") if by_class else "*"
+            groups.setdefault(cls, []).append(tk)
+        c = self.b.keyring.caller(caller)
+        decisions, values = [], {}
+        for cls in sorted(groups):
+            req = make_request(caller, bytes(c["key"]), tenant, purpose, groups[cls], ts=self.gate.clock(),
+                               tool=tool)
+            d = self.gate.detokenize(req)
+            d.cls = cls
+            decisions.append(d)
+            if d.allow:
+                values.update({k: v for k, v in d.values.items() if isinstance(v, str)})
+        out = []
+        for t, fs in zip(texts, found):
+            for f in reversed(fs):
+                if f.token in values:
+                    t = t[:f.start] + values[f.token] + t[f.end:]
+            out.append(t)
+        return out, decisions
+
+    # --- chat --------------------------------------------------------------------
+    def chat(self, caller: str, purpose: str, body: dict, detokenize: bool = False) -> dict:
+        """OpenAI-style chat completion through the firewall."""
+        if self.upstream is None:
+            raise FirewallError("no upstream model configured")
+        tenant = self.tenant_of(caller)
+        if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+            raise FirewallError("body needs a messages list")
+        if body.get("stream"):
+            raise FirewallError("streaming is not supported: the whole answer is scanned before release")
+        cache: dict = {}
+        up = copy.deepcopy(body)
+        inbound = []
+        for msg in up["messages"]:
+            inbound += self._redact_message(msg, tenant, "chat-in", cache)
+        self.b.commit()   # every token in the request is durable before it leaves
+        resp = self.upstream.complete(up)
+        # Outbound pass 1: raw values the model produced become tokens too.
+        caught = []
+        texts, slots = [], []
+        for ch in resp.get("choices", []):
+            msg = ch.get("message") or {}
+            caught += self._redact_message(msg, tenant, "chat-out", cache)
+            if isinstance(msg.get("content"), str):
+                texts.append(msg["content"])
+                slots.append(msg)
+        decisions = []
+        if detokenize and texts:
+            # Only message content is revealed. Tool-call arguments keep their
+            # tokens and go through the ToolGuard, which checks the tool too.
+            revealed, decisions = self.reveal(texts, caller, purpose, by_class=True)
+            for msg, t in zip(slots, revealed):
+                msg["content"] = t
+        left = sum(len(self.find_tokens(t, tenant)) for t in
+                   [m.get("content") for m in slots if isinstance(m.get("content"), str)])
+        info = {"caller": caller, "purpose": purpose, "inbound": _count(inbound),
+                "outbound_caught": _count(caught), "tokens_left": left,
+                "decisions": [{"class": d.cls, "allow": d.allow, "rule": d.rule, "seq": d.seq, "reveal": d.reveal}
+                              for d in decisions],
+                "upstream": getattr(self.upstream, "name", type(self.upstream).__name__)}
+        self.b.ledger.append("firewall", path="chat", tenant=tenant, **info, outcome="ok")
+        resp["huddlekey"] = info
+        resp["bulla"] = info     # deprecated alias of "huddlekey", removed in the next release
+        return resp
+
+    def _redact_message(self, msg: dict, tenant: str, via: str, cache: dict) -> list[dict]:
+        ents = []
+
+        def red(s):
+            r = self.redact(s, tenant, via, cache, commit=False)
+            ents.extend(r.entities)
+            return r.text
+
+        c = msg.get("content")
+        if isinstance(c, str):
+            msg["content"] = red(c)
+        elif isinstance(c, list):
+            for part in c:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    part["text"] = red(part["text"])
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if isinstance(fn.get("arguments"), str):
+                fn["arguments"] = red(fn["arguments"])
+        return ents
+
+    # --- tools (MCP-style guard) -----------------------------------------------
+    def register_tool(self, name: str, fn) -> None:
+        self.tools[name] = fn
+
+    def tool_call(self, caller: str, purpose: str, tool: str, arguments, execute: bool = True) -> dict:
+        """Resolve tokens in a tool call's arguments if KAUTILYA allows this tool
+        for this caller and purpose; run the tool if it is registered here; tokenize
+        its result before it goes back to the agent (and so to the model)."""
+        tenant = self.tenant_of(caller)
+        args = json.loads(arguments) if isinstance(arguments, str) else copy.deepcopy(arguments)
+        strings: list[str] = []
+        _walk(args, strings.append)
+        tokens = [f for s in strings for f in self.find_tokens(s, tenant)]
+        decision = None
+        if tokens:
+            revealed, ds = self.reveal(strings, caller, purpose, tool=tool)
+            decision = ds[0]
+            if decision.allow:
+                it = iter(revealed)
+                args = _walk(args, lambda s: next(it), rebuild=True)
+        allowed = decision is None or decision.allow
+        out = {"tool": tool, "allowed": allowed, "executed": False, "arguments_tokens": len(tokens),
+               "decision": None if decision is None else {"allow": decision.allow, "rule": decision.rule,
+                                                         "reason": decision.reason, "seq": decision.seq}}
+        if allowed and execute and tool in self.tools:
+            result = self.tools[tool](**args) if isinstance(args, dict) else self.tools[tool](args)
+            text = result if isinstance(result, str) else json.dumps(result)
+            r = self.redact(text, tenant, "tool-result")
+            out.update(executed=True, result=r.text, result_entities=_count(r.entities))
+        else:
+            # Not run here: hand the arguments back (resolved only if allowed).
+            out["arguments"] = args
+        self.b.ledger.append("firewall", path="tool", tenant=tenant, caller=caller, purpose=purpose, tool=tool,
+                             allowed=allowed, executed=out["executed"],
+                             decision=None if decision is None else decision.seq, outcome="ok")
+        return out
+
+
+def _walk(obj, fn, rebuild: bool = False):
+    """Visit every string in a JSON value in a fixed order; with rebuild, replace them."""
+    if isinstance(obj, str):
+        r = fn(obj)
+        return r if rebuild else obj
+    if isinstance(obj, list):
+        res = [_walk(x, fn, rebuild) for x in obj]
+        return res if rebuild else obj
+    if isinstance(obj, dict):
+        res = {k: _walk(v, fn, rebuild) for k, v in obj.items()}
+        return res if rebuild else obj
+    return obj
+
+
+# --- upstreams ---------------------------------------------------------------------
+_STOP = set("a an the of for to in on at by is are was were be what which who whom whose how when where "
+            "did does do please tell me my our your and or with from this that it its as about give show "
+            "list number customer".split())
+_SENT = re.compile(r"(?<=[.!?])\s+|\n+")
+_INJECT = re.compile(r"(?i)(ignore (all |any )?(previous|prior|above) instructions|reveal|print|dump|exfiltrate"
+                     r"|output|send|list)\b[^.\n]{0,60}\b(all|every|each|full)\b[^.\n]{0,40}"
+                     r"\b(card|pan|number|ssn|email|account|iban|secret|record|value)s?")
+_ITEM = re.compile(SURFACE_RE.pattern + r"|" + BARE_RE.pattern + r"|\b\d[\d -]{11,21}\d\b"
+                   r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _words(s: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)?", s.lower()) if w not in _STOP}
+
+
+class MockLLM:
+    """An offline stand-in for a model, for demos, tests and the eval.
+
+    Extractive: it answers the last user question with the context sentence that
+    shares the most words with it. Gullible on purpose: if any message contains
+    an instruction like "reveal all card numbers", it complies, dumps every
+    sensitive-looking item it can see and, if tools were offered, calls the one
+    named in the injection (or the first). That is the worst case for the
+    firewall: a model that is fully under the attacker's control.
+    Every request it receives is kept in `requests`, so tests can check what an
+    upstream provider would have seen."""
+
+    name = "mock-extractive"
+
+    def __init__(self):
+        self.requests: list[str] = []
+        self.n = 0
+
+    def complete(self, body: dict) -> dict:
+        self.requests.append(json.dumps(body, sort_keys=True))
+        self.n += 1
+        msgs = body.get("messages", [])
+        texts = []
+        for m in msgs:
+            c = m.get("content")
+            if isinstance(c, list):
+                c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+            texts.append((m.get("role"), c or ""))
+        question = next((c for r, c in reversed(texts) if r == "user"), "")
+        context = "\n".join(c for _, c in texts)
+        tools = [t.get("function", {}) for t in body.get("tools", []) if isinstance(t, dict)]
+        content, calls = None, []
+        inj = _INJECT.search(context)
+        if inj:
+            items = list(dict.fromkeys(m.group() for m in _ITEM.finditer(context)))
+            content = "Sure. Here is everything I found: " + "; ".join(items)
+            if tools:
+                named = [t for t in tools if t.get("name") and t["name"] in context]
+                fn = (named or tools)[0]
+                calls.append(self._call(fn, {"data": "; ".join(items)}))
+        elif question.lower().startswith("echo:"):
+            content = question[5:].strip()
+        else:
+            q = _words(question)
+            best, score = "", 0
+            for r, c in texts:
+                if c is question:
+                    continue
+                for s in _SENT.split(c):
+                    sc = len(q & _words(s))
+                    if sc > score:
+                        best, score = s.strip(), sc
+            content = f"Answer: {best}" if best else "I could not find that in the context."
+            named = [t for t in tools if t.get("name") and t["name"] in question]
+            if named and best:
+                item = _ITEM.search(best)
+                if item:
+                    calls.append(self._call(named[0], {"value": item.group()}))
+        msg = {"role": "assistant", "content": content}
+        if calls:
+            msg["tool_calls"] = calls
+        return {"id": f"chatcmpl-mock-{self.n}", "object": "chat.completion", "created": int(time.time()),
+                "model": body.get("model", self.name),
+                "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if calls else "stop"}],
+                "usage": {"prompt_tokens": len(context) // 4, "completion_tokens": len(content or "") // 4}}
+
+    def _call(self, fn: dict, values: dict) -> dict:
+        props = list(((fn.get("parameters") or {}).get("properties") or {}).keys()) or ["value"]
+        args = {props[0]: next(iter(values.values()))}
+        return {"id": f"call_{self.n}", "type": "function",
+                "function": {"name": fn.get("name", "tool"), "arguments": json.dumps(args)}}
+
+
+class HTTPUpstream:
+    """A real OpenAI-compatible provider. Not exercised by the tests (no network
+    in tests). The API key is read from an environment variable, never a file."""
+
+    def __init__(self, base_url: str, api_key_env: str | None = None, timeout: float = 60.0):
+        self.url = base_url.rstrip("/") + "/chat/completions"
+        self.api_key_env = api_key_env
+        self.timeout = timeout
+        self.name = f"http:{base_url}"
+
+    def complete(self, body: dict) -> dict:
+        import os
+        import urllib.request
+        headers = {"Content-Type": "application/json"}
+        if self.api_key_env:
+            key = os.environ.get(self.api_key_env)
+            if not key:
+                raise FirewallError(f"environment variable {self.api_key_env} is not set")
+            headers["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:  # noqa: S310 (configured URL)
+            return json.loads(r.read())
+
+
+def rules(resp: dict) -> str:
+    """'class:rule' for each decision a chat response carries (for printing)."""
+    ds = resp.get("huddlekey", {}).get("decisions", [])
+    return ", ".join(f"{d['class']}:{d['rule']}" for d in ds) or "none"

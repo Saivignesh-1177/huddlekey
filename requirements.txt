@@ -1,0 +1,2 @@
+# Runtime: stdlib plus pyca/cryptography (AES-GCM, AES block for FF1, HKDF).
+cryptography==51.0.1

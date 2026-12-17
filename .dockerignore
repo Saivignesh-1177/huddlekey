@@ -1,0 +1,17 @@
+.git
+.github
+.huddlekey
+**/__pycache__
+**/*.pyc
+*.share
+*.key
+custodians/
+recovery/
+callers/
+keyring.sealed
+custody.json
+*.db*
+khipu.jsonl*
+tests/
+docs/
+deploy/

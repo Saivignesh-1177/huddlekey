@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "description": "Sample AI firewall config. Every built-in detector is on unless switched off here.",
+  "builtins": {
+    "PAN": {"mode": "vault", "hint": "none"},
+    "SSN": {"mode": "vault"},
+    "AWS_KEY": {"action": "redact"},
+    "SECRET": {"action": "redact"}
+  },
+  "custom": [
+    {"type": "MRN", "class": "mrn", "regex": "(?i)\\bMRN[:#\\s-]*([0-9]{6,10})\\b", "group": 1,
+     "description": "Medical record number after an MRN label; only the digits are tokenized."}
+  ],
+  "dictionaries": [
+    {"type": "CODENAME", "class": "codename", "terms": ["Project Nightjar", "Project Kestrel"],
+     "description": "Internal project names that must not reach an external model."}
+  ],
+  "secret_min_entropy": 3.0,
+  "reuse_tokens": true
+}

@@ -1,0 +1,21 @@
+# Local state: keyring, vault and ledger. Never commit these.
+.huddlekey/
+*.db
+*.db-wal
+*.db-shm
+khipu.jsonl*
+keyring.json
+__pycache__/
+*.pyc
+.venv/
+venv/
+# Phase 2 custody, caller keys and policy state. Never commit these.
+*.share
+custodians/
+recovery/
+callers/
+*.key
+keyring.sealed
+keyring.tmp
+custody.json
+custody-attempts.jsonl

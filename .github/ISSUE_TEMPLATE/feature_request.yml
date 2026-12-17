@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a change or a new capability.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and where does Huddlekey get in the way or fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: The change you have in mind. Commands, config or API sketches help.
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security impact
+      description: Does this widen what a caller, the model or an operator can do? Which limit in docs/LIMITS.md does it touch?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered

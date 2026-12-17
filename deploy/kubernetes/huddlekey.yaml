@@ -1,0 +1,192 @@
+# Minimal Huddlekey deployment: one replica (KHIPU has a single writer), restricted
+# Pod Security, default-deny network policy, auto-unseal through OpenBao Transit.
+# Not applied to a cluster in this repo; checked by tests/test_ops.py.
+#
+# Before applying:
+#   1. Run the init ceremony somewhere else with the same provider, e.g.
+#        huddlekey --kms vault-transit --kms-key huddlekey-kdk --kms-addr https://openbao... init --kms-mode auto
+#      hand out the shares, and copy only keyring.sealed, custody.json, policy.json,
+#      firewall.json and the ledger into the huddlekey-state volume.
+#   2. Create the token Secret (prefer a short-lived token from an OpenBao agent
+#      or the Kubernetes auth method; a static token is the simplest thing that works).
+#   3. Replace the image reference with your registry and digest.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: huddlekey
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: huddlekey
+  namespace: huddlekey
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: huddlekey-state
+  namespace: huddlekey
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: huddlekey
+  namespace: huddlekey
+  labels:
+    app.kubernetes.io/name: huddlekey
+spec:
+  replicas: 1                     # one ledger writer; do not scale out
+  strategy:
+    type: Recreate                # never two pods on the same ledger, even during a rollout
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: huddlekey
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: huddlekey
+    spec:
+      serviceAccountName: huddlekey
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: huddlekey
+          image: ghcr.io/example/huddlekey@sha256:0000000000000000000000000000000000000000000000000000000000000000  # replace
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "--host", "0.0.0.0", "--port", "8088"]
+          ports:
+            - name: http
+              containerPort: 8088
+          env:
+            - name: HUDDLEKEY_HOME
+              value: /var/lib/huddlekey
+            - name: HUDDLEKEY_KMS
+              value: vault-transit
+            - name: HUDDLEKEY_KMS_KEY
+              value: huddlekey-kdk
+            - name: VAULT_ADDR
+              value: https://openbao.openbao.svc:8200
+            - name: VAULT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: huddlekey-openbao-token
+                  key: token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:           # 503 while sealed, so no traffic before auto-unseal
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/huddlekey
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: huddlekey-state
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: huddlekey
+  namespace: huddlekey
+spec:
+  selector:
+    app.kubernetes.io/name: huddlekey
+  ports:
+    - name: http
+      port: 8088
+      targetPort: http
+---
+# Default deny both ways, then open only what Huddlekey needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: huddlekey
+  namespace: huddlekey
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: huddlekey
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:                       # callers: namespaces that opt in with a label
+        - namespaceSelector:
+            matchLabels:
+              huddlekey.io/client: "true"
+        - namespaceSelector:      # Prometheus scrapes /metrics on the same port
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8088
+  egress:
+    - to:                         # DNS
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:                         # OpenBao Transit for auto-unseal
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openbao
+      ports:
+        - protocol: TCP
+          port: 8200
+    # No rule for a model provider: the default upstream is the offline mock.
+    # With --upstream-url, add an egress rule for that provider's address only.

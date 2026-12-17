@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "default": "deny",
+  "description": "Sample KAUTILYA policy for the AI firewall demo (tenant acme). The model is never a caller: every rule is about the application or agent that calls the gateway.",
+  "rules": [
+    {
+      "id": "D1-no-marketing",
+      "effect": "deny",
+      "description": "Nobody detokenizes anything for marketing.",
+      "roles": ["*"], "tenants": ["*"], "classes": ["*"], "purposes": ["marketing"]
+    },
+    {
+      "id": "D2-no-egress-tools",
+      "effect": "deny",
+      "description": "Tools that send data out of the company never get real values, whoever asks.",
+      "roles": ["*"], "tenants": ["*"], "classes": ["*"], "purposes": ["*"],
+      "tools": ["http_post", "send_email"]
+    },
+    {
+      "id": "A1-support-chat",
+      "effect": "allow",
+      "description": "Support agents chatting about a customer see the last four digits of up to 3 cards per answer.",
+      "roles": ["support"], "tenants": ["acme"], "classes": ["pan"], "purposes": ["support-chat"],
+      "reveal": "last4",
+      "max_records": 3,
+      "rate": {"window_s": 3600, "max_requests": 200, "max_records": 300}
+    },
+    {
+      "id": "A2-care-reply",
+      "effect": "allow",
+      "description": "Customer-care drafts replies, so it sees full contact details.",
+      "roles": ["care"], "tenants": ["acme"], "classes": ["email", "phone"], "purposes": ["customer-reply"],
+      "max_records": 5,
+      "rate": {"window_s": 3600, "max_requests": 200, "max_records": 500}
+    },
+    {
+      "id": "A3-refund-tool",
+      "effect": "allow",
+      "description": "The refund agent's issue_refund tool gets one real card number per call.",
+      "roles": ["support"], "tenants": ["acme"], "classes": ["pan"], "purposes": ["refund"],
+      "tools": ["issue_refund"],
+      "max_records": 1,
+      "rate": {"window_s": 3600, "max_requests": 50, "max_records": 50}
+    }
+  ]
+}

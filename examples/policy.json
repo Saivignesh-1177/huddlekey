@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "default": "deny",
+  "description": "Sample KAUTILYA policy for the acme tenant. Anything not allowed here is denied.",
+  "rules": [
+    {
+      "id": "D1-no-marketing",
+      "effect": "deny",
+      "description": "Nobody detokenizes anything for marketing, whatever an allow rule says.",
+      "roles": ["*"], "tenants": ["*"], "classes": ["*"], "purposes": ["marketing"]
+    },
+    {
+      "id": "R1-support-refund",
+      "effect": "allow",
+      "description": "Support agents see one card at a time to process a refund.",
+      "roles": ["support"], "tenants": ["acme"], "classes": ["pan"], "purposes": ["refund"],
+      "max_records": 1,
+      "rate": {"window_s": 60, "max_requests": 10, "max_records": 10}
+    },
+    {
+      "id": "R2-settlement-batch",
+      "effect": "allow",
+      "description": "Settlement runs batches. Above 100 records a risk officer co-signs.",
+      "roles": ["settlement"], "tenants": ["acme"], "classes": ["pan"], "purposes": ["settlement"],
+      "max_records": 1000,
+      "two_person_above": 100,
+      "approver_roles": ["risk"],
+      "rate": {"window_s": 3600, "max_requests": 20, "max_records": 300}
+    },
+    {
+      "id": "R3-fraud-weekday",
+      "effect": "allow",
+      "description": "Fraud analysts, staffed hours only.",
+      "roles": ["fraud"], "tenants": ["acme"], "classes": ["pan", "email"], "purposes": ["investigation"],
+      "hours_utc": [6, 22],
+      "days": ["mon", "tue", "wed", "thu", "fri"],
+      "max_records": 20,
+      "rate": {"window_s": 3600, "max_requests": 30, "max_records": 100}
+    }
+  ]
+}
